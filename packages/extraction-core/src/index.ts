@@ -52,4 +52,4 @@ export { PASSWORDLESS_PAGE_KEYWORDS_BY_LANG } from './extraction/passwordless-pa
 export { shapeScore, type ExpectedShape } from './matching/shape-matcher.js'
 export { domainAffinity, extractETLD, isAliasMatch, tokenOverlap } from './matching/domain-affinity.js'
 export { recencyBoost, sessionBoost } from './matching/recency-scorer.js'
-export { DOMAIN_ALIASES, WATCH_SESSION_SCORING } from './matching/scoring-config.js'
+export { DOMAIN_ALIASES, SITE_ONLY_ALIAS_DOMAINS, WATCH_SESSION_SCORING } from './matching/scoring-config.js'

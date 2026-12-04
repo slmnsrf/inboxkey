@@ -30,18 +30,19 @@ export const DOMAIN_ALIASES: Record<string, string> = {
   "outlook.com": "microsoft.com",
   "hotmail.com": "microsoft.com",
   "microsoftonline.com": "microsoft.com",
-  "office.com": "microsoft.com",
   "xbox.com": "microsoft.com",
   // Same-owner pairs: the sign-in page and the sending domain belong to
   // one company. Two aliases of one canonical domain also match each
   // other, so only add a domain when every address under it is operated
-  // by that company (no tenant-hosting or public mailbox domains).
+  // by that company and every page under it is written by that company.
+  // Left out on purpose: public mailbox domains, and domains that serve
+  // pages or files authored by their users (office.com hosts Forms,
+  // discordapp.com hosts uploaded attachments).
   "tarkov.com": "escapefromtarkov.com",
   "battlestategames.com": "escapefromtarkov.com",
   "twitter.com": "x.com",
   "facebookmail.com": "facebook.com",
   "steamcommunity.com": "steampowered.com",
-  "discordapp.com": "discord.com",
   "chatgpt.com": "openai.com",
   "claude.ai": "anthropic.com",
   "notion.com": "notion.so",

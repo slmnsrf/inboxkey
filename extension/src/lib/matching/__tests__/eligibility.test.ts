@@ -301,6 +301,16 @@ describe("isNewArrivalCandidateEligibleForAutofill", () => {
       expect(emailCandidate("www.xbox.com", "hotmail.com")).toBe(false)
     })
 
+    it("rejects a public mailbox sender on that provider's own sign-in page", () => {
+      // An exact domain match is no evidence here: the sender could be
+      // any holder of a live.com / outlook.com / hotmail.com address.
+      expect(emailCandidate("login.live.com", "live.com")).toBe(false)
+      expect(emailCandidate("outlook.com", "outlook.com")).toBe(false)
+      expect(emailCandidate("www.hotmail.com", "hotmail.com")).toBe(false)
+      // The provider's own sending domain still matches.
+      expect(emailCandidate("login.live.com", "microsoft.com")).toBe(true)
+    })
+
     it("accepts tarkov.com for an escapefromtarkov.com sender once the alias is audited", () => {
       // The alias pair ships with the extraction package. It is injected
       // here when absent so this test pins the eligibility behaviour

@@ -43,9 +43,7 @@ describe('same-owner domain aliases', () => {
     ['twitter.com', 'x.com'],
     ['facebookmail.com', 'facebook.com'],
     ['steamcommunity.com', 'steampowered.com'],
-    ['discordapp.com', 'discord.com'],
     ['microsoftonline.com', 'microsoft.com'],
-    ['office.com', 'microsoft.com'],
     ['xbox.com', 'microsoft.com'],
     ['chatgpt.com', 'openai.com'],
     ['claude.ai', 'anthropic.com'],
@@ -64,7 +62,18 @@ describe('same-owner domain aliases', () => {
 
   it('matches two aliases of one owner with each other', () => {
     expect(isAliasMatch('tarkov.com', 'battlestategames.com')).toBe(true)
-    expect(isAliasMatch('xbox.com', 'office.com')).toBe(true)
+    expect(isAliasMatch('xbox.com', 'microsoftonline.com')).toBe(true)
+  })
+
+  it('leaves out domains that serve pages or files written by their users', () => {
+    // forms.office.com hosts forms anyone can author, and discordapp.com
+    // serves uploaded attachments. A code mailed by the owner must not
+    // become eligible on such a page.
+    expect(DOMAIN_ALIASES['office.com']).toBeUndefined()
+    expect(DOMAIN_ALIASES['discordapp.com']).toBeUndefined()
+    expect(domainAffinity('office.com', 'microsoft.com')).toBeLessThan(0.9)
+    expect(domainAffinity('office.com', 'xbox.com')).toBeLessThan(0.9)
+    expect(domainAffinity('discordapp.com', 'discord.com')).toBeLessThan(0.9)
   })
 
   it('does not match aliases across owners', () => {

@@ -15,6 +15,7 @@
  */
 
 import { domainAffinity, extractETLD } from "@/lib/matching/domain-affinity"
+import { SITE_ONLY_ALIAS_DOMAINS } from "@/lib/matching/scoring-config"
 import { SHARED_HOST_BLOCKLIST } from "@/lib/constants"
 
 type SessionChannel = 'email' | 'sms'
@@ -131,6 +132,11 @@ export function isStrictDomainMatch(
   // tldts returns the shared suffix as the registrable domain for
   // arbitrary subdomains (e.g. attacker.github.io → github.io).
   if (SHARED_HOST_BLOCKLIST.has(siteETLD)) return false
+
+  // A public mailbox domain says nothing about who sent the mail, not
+  // even on that provider's own sign-in page: anyone can hold an address
+  // under it. The provider's real codes come from its company domain.
+  if (SITE_ONLY_ALIAS_DOMAINS.has(senderETLD.toLowerCase())) return false
 
   // Pass `senderETLD` as both senderETLD and (no subject) so token-
   // overlap via subject does not contribute. We deliberately do NOT
