@@ -618,6 +618,55 @@ describe('WatchSession lifecycle', () => {
     })
   })
 
+  // ─── Stopped while the code is being handled ─────────────────────────────
+
+  describe('stop while a found code is being handled', () => {
+    it('does not fill when stopped while the site setting is being read', async () => {
+      const field = createField()
+      const onAutofill = vi.fn(async () => true as const)
+      const onCodeFound = vi.fn()
+      const session = new WatchSession(field, detectionFor(field), { onCodeFound, onAutofill })
+      await session.start()
+      await emit({ type: 'SESSION_STARTED', session: { id: 's-stop-1' } })
+
+      const gate = deferred<boolean>()
+      vi.mocked(isDomainEnabled).mockReturnValueOnce(gate.promise)
+      const handling = emit(codeFound())
+      await flush(3)
+      session.stop()
+      gate.resolve(true)
+      await handling
+      await flush(3)
+
+      expect(onAutofill).not.toHaveBeenCalled()
+      expect(onCodeFound).not.toHaveBeenCalled()
+      expect(vi.mocked(showNotification)).not.toHaveBeenCalled()
+    })
+
+    it('does not copy or notify when stopped during the fill', async () => {
+      const field = createField()
+      const fill = deferred<boolean>()
+      const onAutofill = vi.fn(() => fill.promise)
+      const session = new WatchSession(field, detectionFor(field), {
+        onCodeFound: vi.fn(),
+        onAutofill,
+      })
+      await session.start()
+      await emit({ type: 'SESSION_STARTED', session: { id: 's-stop-2' } })
+
+      const handling = emit(codeFound())
+      await flush(5)
+      expect(onAutofill).toHaveBeenCalledTimes(1)
+      session.stop()
+      fill.resolve(false)
+      await handling
+      await flush(5)
+
+      expect(vi.mocked(showNotification)).not.toHaveBeenCalled()
+      expect(sentMessageTypes()).not.toContain('SHOW_CODE_NOTIFICATION')
+    })
+  })
+
   // ─── Extension reloaded under the page ───────────────────────────────────
 
   describe('extension context lost', () => {

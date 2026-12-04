@@ -577,6 +577,12 @@ export class WatchSession {
       return
     }
 
+    // The owner can stop this session while the settings above are being
+    // read, for example because another field took over or the page
+    // moved on. From then on the field is no longer this session's to
+    // fill; the code stays available in the popup.
+    if (this.stopped) return
+
     // Phase 2: lazy-create the chip if listening was suppressed.
     // The chip starts in 'listening' state and is updated to 'filled'
     // by tryAutofill. A brief flash is acceptable for the rare case
@@ -587,6 +593,10 @@ export class WatchSession {
         this.chipTimeoutSeconds,
         { onClose: this.chipCloseHandler }
       )
+      if (this.stopped) {
+        this.hideChip()
+        return
+      }
     }
 
     this.callbacks.onCodeFound(codeResult)
@@ -621,6 +631,9 @@ export class WatchSession {
       this.hideChip()
       return
     }
+
+    // Stopped during the fill: no submit click, no clipboard, no toast.
+    if (this.stopped) return
 
     if (outcome === 'filled' && effectiveAutomationLevel === 'full-automation') {
       // Full automation: try to click submit button
@@ -685,6 +698,8 @@ export class WatchSession {
       if (extendedDetection) {
         console.log('[WatchSession] Extended button detection enabled')
       }
+
+      if (this.stopped) return
 
       const clicked = await findAndClickSubmitButton(this.field, extendedDetection)
 

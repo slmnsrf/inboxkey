@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import {
   SeenMessageStore,
+  SessionSeenScope,
   HIT_TTL_MS,
   MISS_TTL_MS,
 } from '@/lib/services/seen-message-store'
@@ -136,5 +137,72 @@ describe('SeenMessageStore', () => {
     expect(await store.hasSeen('msg-1')).toBe(true)
     expect(await store.hasSeen('msg-2')).toBe(true)
     expect(await store.hasSeen('msg-3')).toBe(true)
+  })
+})
+
+describe('SessionSeenScope', () => {
+  beforeEach(() => {
+    vi.mocked(chrome.storage.session.get).mockResolvedValue({})
+    vi.mocked(chrome.storage.session.set).mockResolvedValue(undefined)
+  })
+
+  const KEY = 'mailbox-1:msg-1:6'
+
+  it('reports the first reader that got a result as the first sighting', async () => {
+    const shared = new SeenMessageStore()
+    const scope = new SessionSeenScope(shared)
+
+    await scope.add(KEY, HIT_TTL_MS)
+
+    expect(scope.isFirstSighting('mailbox-1', 'msg-1')).toBe(true)
+    expect(await shared.hasSeenHit(KEY)).toBe(true)
+  })
+
+  it('is not a first sighting when another reader already got the result', async () => {
+    const shared = new SeenMessageStore()
+    await shared.add(KEY, HIT_TTL_MS)
+    const scope = new SessionSeenScope(shared)
+
+    await scope.add(KEY, HIT_TTL_MS)
+
+    expect(scope.isFirstSighting('mailbox-1', 'msg-1')).toBe(false)
+  })
+
+  it('counts a result as a first sighting when an earlier reader found nothing', async () => {
+    // A popup sync reads without the shape of the page's field and can
+    // miss a code that the session then finds. The popup has not been
+    // given that code yet.
+    const shared = new SeenMessageStore()
+    await shared.add(KEY, MISS_TTL_MS)
+    expect(await shared.hasSeenHit(KEY)).toBe(false)
+    const scope = new SessionSeenScope(shared)
+
+    await scope.add(KEY, HIT_TTL_MS)
+
+    expect(scope.isFirstSighting('mailbox-1', 'msg-1')).toBe(true)
+    expect(await shared.hasSeenHit(KEY)).toBe(true)
+  })
+
+  it('hands the upgraded result on only once', async () => {
+    const shared = new SeenMessageStore()
+    await shared.add(KEY, MISS_TTL_MS)
+    const first = new SessionSeenScope(shared)
+    const second = new SessionSeenScope(shared)
+
+    await first.add(KEY, HIT_TTL_MS)
+    await second.add(KEY, HIT_TTL_MS)
+
+    expect(first.isFirstSighting('mailbox-1', 'msg-1')).toBe(true)
+    expect(second.isFirstSighting('mailbox-1', 'msg-1')).toBe(false)
+  })
+
+  it('does not treat its own miss as a sighting over an earlier miss', async () => {
+    const shared = new SeenMessageStore()
+    await shared.add(KEY, MISS_TTL_MS)
+    const scope = new SessionSeenScope(shared)
+
+    await scope.add(KEY, MISS_TTL_MS)
+
+    expect(scope.isFirstSighting('mailbox-1', 'msg-1')).toBe(false)
   })
 })

@@ -36,6 +36,11 @@ export const MISS_TTL_MS = 5 * 60 * 1000
 export interface SeenStoreLike {
   hasSeen(messageId: string): Promise<boolean>
   add(messageId: string, ttl: number): Promise<void>
+  /**
+   * True when the message is recorded as one that produced a code or
+   * link. Optional: a store without it is asked `hasSeen` instead.
+   */
+  hasSeenHit?(messageId: string): Promise<boolean>
 }
 
 /**
@@ -118,6 +123,15 @@ export class SeenMessageStore implements SeenStoreLike {
   }
 
   /**
+   * Like hasSeen, but only for messages recorded with a result. A message
+   * that was read without finding anything does not count.
+   */
+  async hasSeenHit(messageId: string): Promise<boolean> {
+    if (!(await this.hasSeen(messageId))) return false
+    return (this.entries.get(messageId)?.ttl ?? 0) >= HIT_TTL_MS
+  }
+
+  /**
    * Mark a single message ID as seen with the given TTL and persist
    * immediately. Callers pick HIT_TTL_MS for messages that produced a
    * candidate and MISS_TTL_MS for messages that did not.
@@ -168,7 +182,13 @@ export class SeenMessageStore implements SeenStoreLike {
  * The shared store keeps its own job, which is to hand each message to
  * the popup once. `add` therefore still records the message there, and
  * `isFirstSighting` tells the caller whether this scope was the first
- * reader, meaning the popup has not been given the message yet.
+ * reader to get a result from it, meaning the popup has not been given
+ * the message yet.
+ *
+ * A session reads with the shape of the page's field, which can find a
+ * code where a reader without that shape found nothing. Such an earlier
+ * miss does not count as a sighting: the result replaces it in the
+ * shared store and is still handed on.
  *
  * Lives in memory for the length of one session.
  */
@@ -184,7 +204,12 @@ export class SessionSeenScope implements SeenStoreLike {
 
   async add(messageId: string, ttl: number): Promise<void> {
     this.seen.add(messageId)
-    if (!(await this.shared.hasSeen(messageId))) {
+    const isHit = ttl >= HIT_TTL_MS
+    const known =
+      isHit && this.shared.hasSeenHit
+        ? await this.shared.hasSeenHit(messageId)
+        : await this.shared.hasSeen(messageId)
+    if (!known) {
       this.firstSightings.add(messageId)
       await this.shared.add(messageId, ttl)
     }
