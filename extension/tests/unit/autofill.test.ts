@@ -357,6 +357,23 @@ describe('Autofill', () => {
       expect(field.value).toBe('123456')
     })
 
+    it('should write nothing when the caller withdrew while the site setting was read', async () => {
+      const field = document.createElement('input')
+      field.type = 'text'
+      document.body.appendChild(field)
+
+      // Not stopped when the fill is requested, stopped by the time the
+      // asynchronous site check has finished.
+      let stopped = false
+      vi.mocked(isDomainEnabled).mockImplementationOnce(async () => {
+        stopped = true
+        return true
+      })
+
+      expect(await attemptAutofill({ code: '123456', field, shouldAbort: () => stopped })).toBe('failed')
+      expect(field.value).toBe('')
+    })
+
     it('should report "failed" when the field cannot be filled', async () => {
       const field = document.createElement('input')
       field.type = 'text'

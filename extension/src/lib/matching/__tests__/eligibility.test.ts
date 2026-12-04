@@ -84,6 +84,16 @@ describe("isStrictDomainMatch", () => {
       }
     })
 
+    it("rejects user-authored pages that share the owner's registrable domain", () => {
+      // A form on docs.google.com is written by anyone, but its
+      // registrable domain is the one Google account codes come from.
+      expect(isStrictDomainMatch("docs.google.com", "google.com")).toBe(false)
+      expect(isStrictDomainMatch("sites.google.com", "google.com")).toBe(false)
+      expect(isStrictDomainMatch("script.google.com", "google.com")).toBe(false)
+      // The owner's own sign-in page is unaffected.
+      expect(isStrictDomainMatch("accounts.google.com", "google.com")).toBe(true)
+    })
+
     it("keeps pages on an organisation's own subdomains eligible", () => {
       expect(isStrictDomainMatch("login.example.com", "example.com")).toBe(true)
       expect(isStrictDomainMatch("acme.my.salesforce.com", "salesforce.com")).toBe(true)

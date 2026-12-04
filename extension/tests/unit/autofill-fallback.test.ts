@@ -261,7 +261,8 @@ describe("Autofill Fallback", () => {
       )
       expect(onAutofill).toHaveBeenCalledWith(
         expect.objectContaining({ code: "123456" }),
-        field
+        field,
+        expect.any(Function)
       )
 
       // Clipboard should NOT be called when autofill succeeds

@@ -15,6 +15,11 @@ import { debugLog } from '@/lib/utils/debug-log'
 export interface AutofillOptions {
   code: string
   field: HTMLInputElement
+  /**
+   * Asked right before the field is written to. Returning true means the
+   * caller no longer owns the field and nothing must be written.
+   */
+  shouldAbort?: () => boolean
 }
 
 function setNativeInputValue(field: HTMLInputElement, value: string): void {
@@ -105,6 +110,12 @@ export async function autofillCode(options: AutofillOptions): Promise<boolean> {
  */
 async function fillTargetField(options: AutofillOptions): Promise<boolean> {
   const { code, field } = options
+
+  // The site setting was read asynchronously just before this point.
+  if (options.shouldAbort?.()) {
+    console.log('[Autofill] Fill was cancelled')
+    return false
+  }
 
   // Validation checks
   if (!code || code.length === 0) {

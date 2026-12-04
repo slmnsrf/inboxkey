@@ -309,11 +309,12 @@ export function clearProcessedFields(): void {
         onCodeHandled: () => {
           cleanupFocusGate()
         },
-        onAutofill: async (result, targetField) => {
+        onAutofill: async (result, targetField, isStopped) => {
           // Try to autofill the code
           const outcome = await attemptAutofill({
             code: result.code,
             field: targetField,
+            shouldAbort: isStopped,
           })
           // "disabled" is passed through so the session skips every
           // fallback (clipboard, toast, system notification) as well.

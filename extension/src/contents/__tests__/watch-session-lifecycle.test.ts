@@ -643,6 +643,30 @@ describe('WatchSession lifecycle', () => {
       expect(vi.mocked(showNotification)).not.toHaveBeenCalled()
     })
 
+    it('tells the fill routine that it was stopped', async () => {
+      const field = createField()
+      let isStopped: (() => boolean) | undefined
+      const fill = deferred<boolean>()
+      const onAutofill = vi.fn((_result: unknown, _field: unknown, stopped: () => boolean) => {
+        isStopped = stopped
+        return fill.promise
+      })
+      const session = new WatchSession(field, detectionFor(field), {
+        onCodeFound: vi.fn(),
+        onAutofill,
+      })
+      await session.start()
+      await emit({ type: 'SESSION_STARTED', session: { id: 's-stop-3' } })
+
+      const handling = emit(codeFound())
+      await flush(5)
+      expect(isStopped?.()).toBe(false)
+      session.stop()
+      expect(isStopped?.()).toBe(true)
+      fill.resolve(false)
+      await handling
+    })
+
     it('does not copy or notify when stopped during the fill', async () => {
       const field = createField()
       const fill = deferred<boolean>()

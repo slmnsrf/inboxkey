@@ -278,7 +278,15 @@ describe('Submit Button Finder', () => {
 
   describe('Dangerous pattern blocking', () => {
     it('should block buttons that request a replacement code', async () => {
-      for (const label of ['Send a new code', 'Send another code', 'Get a new code']) {
+      for (const label of [
+        'Send a new code',
+        'Send another code',
+        'Get a new code',
+        'Send code again',
+        'Send a new verification code',
+        'Send code',
+        'Try again',
+      ]) {
         document.body.innerHTML = ''
         const form = document.createElement('form')
         const field = document.createElement('input')

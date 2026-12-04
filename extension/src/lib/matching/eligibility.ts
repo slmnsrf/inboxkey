@@ -17,7 +17,7 @@
 import { getDomain } from "tldts"
 import { domainAffinity, extractETLD } from "@/lib/matching/domain-affinity"
 import { SITE_ONLY_ALIAS_DOMAINS } from "@/lib/matching/scoring-config"
-import { SHARED_HOST_BLOCKLIST } from "@/lib/constants"
+import { SHARED_HOST_BLOCKLIST, USER_CONTENT_HOSTS } from "@/lib/constants"
 
 type SessionChannel = 'email' | 'sms'
 
@@ -156,6 +156,7 @@ export function isStrictDomainMatch(
   // covers most hosting suffixes; the blocklist holds the ones it lacks.
   if (SHARED_HOST_BLOCKLIST.has(siteETLD)) return false
   if (isSharedHostingPage(pageHost)) return false
+  if (USER_CONTENT_HOSTS.has(pageHost.toLowerCase().trim())) return false
 
   // A public mailbox domain says nothing about who sent the mail, not
   // even on that provider's own sign-in page: anyone can hold an address

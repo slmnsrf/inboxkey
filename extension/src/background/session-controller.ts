@@ -80,6 +80,12 @@ const SMS_AUTOFILL_SETTLE_MS = 5_000
  */
 const DELIVERED_KEY_PREFIX = "delivered:"
 
+/** Candidates a session keeps from one poll (the polling service's maximum). */
+const SESSION_POLL_CANDIDATE_LIMIT = 20
+
+/** Candidates one session poll hands to the popup, newest first. */
+const POPUP_FORWARD_LIMIT = 5
+
 const MAGIC_LINK_PREFIX = "magic-link:"
 
 type SessionStatus = "active" | "filled" | "timedout" | "canceled"
@@ -813,6 +819,10 @@ export class SessionController {
             charset: session.expected.charset,
           },
         }, {
+          // A session weighs every message of the poll against its page.
+          // The default of five would let newer unrelated messages push
+          // out the one code this page is waiting for.
+          keepTopN: SESSION_POLL_CANDIDATE_LIMIT,
           onAdapterBatch: (mailboxId: string, emails: EmailLike[]) => {
             for (const email of emails) {
               if (email.provider === 'google-messages') {
@@ -954,9 +964,9 @@ export class SessionController {
       // messages again that other sessions or a popup sync already
       // processed, and adding those a second time would bring back items
       // the user has cleared or already used.
-      const popupCandidates = candidates.filter(candidate =>
-        seenScope.isFirstSighting(candidate.mailboxId, candidate.messageId)
-      )
+      const popupCandidates = candidates
+        .filter(candidate => seenScope.isFirstSighting(candidate.mailboxId, candidate.messageId))
+        .slice(0, POPUP_FORWARD_LIMIT)
       if (this.popupCacheManager && popupCandidates.length > 0) {
         // Convert candidates to StoredCode format for PopupCache
         const ephemeralCodes = popupCandidates.flatMap(candidate => {

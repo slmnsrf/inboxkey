@@ -70,7 +70,12 @@ interface WatchSessionCallbacks {
   onDismissed?: () => void
   onVetoed?: () => void  // Called when a pre-flight guardrail blocks session start
   onSessionStarted?: (sessionId: string) => void
-  onAutofill?: (result: SessionCodeResult, field: HTMLInputElement) => Promise<AutofillAttemptResult>
+  onAutofill?: (
+    result: SessionCodeResult,
+    field: HTMLInputElement,
+    /** True once the session was stopped; the field must then stay untouched. */
+    isStopped: () => boolean
+  ) => Promise<AutofillAttemptResult>
   onCodeHandled?: () => void
 }
 
@@ -663,7 +668,7 @@ export class WatchSession {
     }
 
     try {
-      const result = await this.callbacks.onAutofill(codeResult, this.field)
+      const result = await this.callbacks.onAutofill(codeResult, this.field, () => this.stopped)
       if (result === 'disabled') {
         console.log("[WatchSession] Site is disabled, nothing was filled")
         return 'disabled'
@@ -745,6 +750,9 @@ export class WatchSession {
 
       // Nothing was filled or copied, so the chip has no result to show.
       this.hideChip()
+
+      // Stopped while the clipboard was being written: show nothing.
+      if (this.stopped) return
 
       // Even if clipboard fails, show notification with code
       showNotification({
