@@ -717,14 +717,34 @@ function anchoredAlphaLength(opts: OTPExtractOptions, allowAlnum: boolean): numb
   return length >= ANCHORED_ALPHA_MIN_LENGTH ? length : undefined
 }
 
-/** A strong code keyword somewhere in the text, tested without regex state. */
-const CODE_KEYWORD_PRESENT = new RegExp(
+/** Own copy of the strong keyword matcher, so its state is not shared. */
+const CODE_KEYWORD_SCAN = new RegExp(
   CODE_KEYWORDS_MATCHER.source,
-  CODE_KEYWORDS_MATCHER.flags.replace('g', '')
+  CODE_KEYWORDS_MATCHER.flags.includes('g') ? CODE_KEYWORDS_MATCHER.flags : CODE_KEYWORDS_MATCHER.flags + 'g'
 )
 
-/** The text ends by announcing a value: "... is", "...:", "... =". */
-const ANNOUNCES_VALUE = /(?::|=|(?<![\p{L}\p{N}])is)\s*$/iu
+/**
+ * What may stand between the keyword and the value it announces: "is",
+ * a colon or equals sign, or one short word followed by a colon
+ * ("lautet:", "est :"). Anything longer is a sentence about the code
+ * ("code request is DENIED"), not a statement of it.
+ */
+const ANNOUNCEMENT_GAP = /^\s*(?:is|[:=]|\p{L}{1,7}\s*[:=])\s*$/iu
+
+/** True when the text ends with a code keyword directly announcing a value. */
+function endsWithCodeAnnouncement(before: string): boolean {
+  const normalized = normalizeKeywordText(before)
+  let keywordEnd = -1
+  for (const m of normalized.matchAll(CODE_KEYWORD_SCAN)) {
+    keywordEnd = (m.index ?? 0) + m[0].length
+  }
+  if (keywordEnd < 0) return false
+  // The matcher may take one boundary character after the keyword.
+  return (
+    ANNOUNCEMENT_GAP.test(normalized.slice(keywordEnd)) ||
+    ANNOUNCEMENT_GAP.test(normalized.slice(keywordEnd - 1))
+  )
+}
 
 /** The value closes its line or its sentence: nothing reads on after it. */
 const ENDS_STATEMENT = /^(?:[.!]?[ \t]*(?:\n|$)|[.!][ \t])/
@@ -732,8 +752,9 @@ const ENDS_STATEMENT = /^(?:[.!]?[ \t]*(?:\n|$)|[.!][ \t])/
 /**
  * A letter-only token is a code only when the email states it as one:
  * written in capitals, exactly as long as the field expects, placed
- * directly after a code keyword and "is" or a colon, and closing the
- * line or sentence ("Your verification code is RJKWMW.").
+ * directly after a code keyword and "is" or a colon with nothing in
+ * between, and closing the line or sentence ("Your verification code is
+ * RJKWMW.").
  *
  * Capitalised prose does not follow that form. "PLEASE enter the code"
  * has no announcement before the word; "CODE IS LISTED BELOW" and
@@ -751,9 +772,7 @@ function isAnchoredAlphaCode(text: string, at: number, raw: string, length: numb
   const line = text.slice(lineStart, nextBreak === -1 ? text.length : nextBreak)
   if (!/\p{Ll}/u.test(line)) return false
 
-  const before = text.slice(Math.max(0, at - 48), at)
-  if (!ANNOUNCES_VALUE.test(before)) return false
-  return CODE_KEYWORD_PRESENT.test(normalizeKeywordText(before))
+  return endsWithCodeAnnouncement(text.slice(Math.max(0, at - 48), at))
 }
 
 /**
@@ -1108,12 +1127,13 @@ const COMMERCIAL_CONTEXT_PATTERNS: ReadonlyArray<RegExp> = [
 
 function isCommercialCodeContext(around: string, sentence?: string): boolean {
   if (!COMMERCIAL_CONTEXT_PATTERNS.some(p => p.test(around))) return false
-  // A sentence that states the code outright ("Your verification code is
-  // 482913.") keeps it when the commercial wording sits in a neighbouring
-  // sentence, such as a promotional line in the footer.
+  // A sentence that names the code for what it is ("Your verification
+  // code is 482913.") keeps it when the commercial wording sits in a
+  // neighbouring sentence, such as a promotional line in the footer. A
+  // bare "Your code is 482913" next to an offer could be the coupon.
   if (
     sentence !== undefined &&
-    hasStrongOtpContext(sentence) &&
+    hasExplicitOtpWording(sentence) &&
     !COMMERCIAL_CONTEXT_PATTERNS.some(p => p.test(sentence))
   ) {
     return false
@@ -1144,8 +1164,13 @@ function isStandaloneYear(code: string): boolean {
   return /^(?:19|20)\d{2}$/.test(code)
 }
 
+/** Wording that only a verification message uses: "verification code", "login code". */
+function hasExplicitOtpWording(around: string): boolean {
+  return /\b(?:single-use|one[-\s]?time|verification|security|login|sign[-\s]?in|auth(?:entication)?|passcode|otp)\s+code\b/i.test(around)
+}
+
 function hasStrongOtpContext(around: string): boolean {
-  return /\b(?:single-use|one[-\s]?time|verification|security|login|sign[-\s]?in|auth(?:entication)?|passcode|otp)\s+code\b/i.test(around) ||
+  return hasExplicitOtpWording(around) ||
     /\b(?:your|enter|use)\s+(?:verification\s+|security\s+|login\s+|sign[-\s]?in\s+|auth(?:entication)?\s+)?code\s+(?:is|below|to)\b/i.test(around)
 }
 

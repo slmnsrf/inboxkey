@@ -48,6 +48,15 @@ describe('letter-only tokens', () => {
       expect(codes('Verification code: PLEASE do not share it', six)).toEqual([])
     })
 
+    it('rejects a capitalised word in a sentence about the code', () => {
+      expect(codes('Your verification code request is DENIED', six)).toEqual([])
+      expect(codes('Your verification code has expired. Status is CLOSED', six)).toEqual([])
+    })
+
+    it('accepts one short linking word before a colon', () => {
+      expect(codes('Ihr Code lautet: RJKWMW', six)).toEqual(['RJKWMW'])
+    })
+
     it('rejects a capitalised word on a line written entirely in capitals', () => {
       expect(codes('YOUR VERIFICATION CODE IS LISTED.' + NL + 'It is 482913', six)).toEqual(['482913'])
     })
@@ -120,6 +129,10 @@ describe('commercial wording in a neighbouring sentence', () => {
   it('keeps a code that its own sentence states outright', () => {
     expect(codes('Your verification code is 482913. Save 20% on your next purchase.')).toEqual(['482913'])
     expect(codes('Get 15% off your next order!\nYour login code is 482913')).toEqual(['482913'])
+  })
+
+  it('does not keep a bare "your code is" next to an offer', () => {
+    expect(codes('Save 20% on your next purchase. Your code is 482913.')).toEqual([])
   })
 
   it('still drops a code offered in the commercial sentence itself', () => {
