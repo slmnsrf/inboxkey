@@ -619,6 +619,12 @@ class FieldOverlay {
     // Abort all event listeners (focus, blur, escape)
     this.abortController.abort()
 
+    // A chip that goes away without a result must not leave "checking for
+    // a code" as the last status a screen reader was given.
+    if (this.currentState === 'listening' && srStatusEl?.textContent === ARIA_TEXT.listening) {
+      srStatusEl.textContent = ''
+    }
+
     // Disconnect IntersectionObserver
     if (this.intersectionObserver) {
       this.intersectionObserver.disconnect()

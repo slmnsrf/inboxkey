@@ -25,6 +25,16 @@ interface NotificationOptions {
 }
 
 const STYLE_ID = 'inboxkey-notification-styles'
+
+/**
+ * Label of the close button, read while the page loads. A toast can be
+ * shown after the extension was reloaded, when the i18n API no longer
+ * answers and the lookup returns the bare key.
+ */
+const DISMISS_LABEL_KEY = 'toast_dismiss_aria'
+const dismissLabelLookup = t(DISMISS_LABEL_KEY)
+const DISMISS_LABEL =
+  dismissLabelLookup === DISMISS_LABEL_KEY ? 'Dismiss notification' : dismissLabelLookup
 const ANIMATION_DURATION_MS = 300
 
 /**
@@ -131,6 +141,8 @@ function createNotificationElement(
   // announced when the user is idle. The role sits on the text wrapper so
   // the close button is not read out as part of the message.
   content.setAttribute('role', type === 'error' ? 'alert' : 'status')
+  content.setAttribute('aria-live', type === 'error' ? 'assertive' : 'polite')
+  content.setAttribute('aria-atomic', 'true')
 
   const titleEl = document.createElement('div')
   titleEl.className = 'inboxkey-notification-title'
@@ -148,7 +160,7 @@ function createNotificationElement(
     const closeBtn = document.createElement('button')
     closeBtn.type = 'button'
     closeBtn.className = 'inboxkey-notification-close'
-    closeBtn.setAttribute('aria-label', t('toast_dismiss_aria') || 'Dismiss notification')
+    closeBtn.setAttribute('aria-label', DISMISS_LABEL)
     closeBtn.textContent = '×' // multiplication sign — visually a clean × glyph
     notification.appendChild(closeBtn)
   }

@@ -719,7 +719,7 @@ describe("Autofill Fallback", () => {
       vi.useRealTimers()
     })
 
-    it("should auto-dismiss info notification after 7 seconds when clipboard fails", async () => {
+    it("should keep the manual-entry notification for 20 seconds when clipboard fails", async () => {
       vi.useFakeTimers()
 
       const field = documentRef.createElement("input")
@@ -752,8 +752,13 @@ describe("Autofill Fallback", () => {
 
       expect(documentRef.querySelector(".inboxkey-notification")).toBeTruthy()
 
-      // Fast-forward 7 seconds + animation time
-      await vi.advanceTimersByTimeAsync(7300)
+      // The code has to be typed in by hand, so the toast stays well
+      // past the length of an ordinary one.
+      await vi.advanceTimersByTimeAsync(12300)
+      expect(documentRef.querySelector(".inboxkey-notification")).toBeTruthy()
+
+      // Fast-forward to 20 seconds + animation time
+      await vi.advanceTimersByTimeAsync(8000)
 
       expect(documentRef.querySelector(".inboxkey-notification")).toBeFalsy()
 

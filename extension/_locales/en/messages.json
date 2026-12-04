@@ -585,11 +585,11 @@
     "description": "Toast body shown beneath the manual-copy title."
   },
   "toast_extension_updated_title": {
-    "message": "The extension was updated",
+    "message": "InboxKey is paused on this page",
     "description": "Toast title shown on a page that was open while the extension was updated or reloaded."
   },
   "toast_extension_updated_message": {
-    "message": "Reloading the page restores InboxKey.",
+    "message": "The extension was updated or reloaded. Reloading the page restores it.",
     "description": "Toast body shown beneath the extension-updated title."
   },
   "toast_link_opened": {

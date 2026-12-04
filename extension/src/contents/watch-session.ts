@@ -88,6 +88,14 @@ const KEEPALIVE_INTERVAL_MS = 8000
 let contextLostNotified = false
 
 /**
+ * Text of that toast, read while the page loads. Once the extension has
+ * been reloaded the i18n API is gone as well, so it cannot be looked up
+ * at the moment the toast is needed.
+ */
+const CONTEXT_LOST_TITLE = t('toast_extension_updated_title')
+const CONTEXT_LOST_MESSAGE = t('toast_extension_updated_message')
+
+/**
  * Active watch session managed in the content script.
  */
 export class WatchSession {
@@ -270,8 +278,8 @@ export class WatchSession {
       if (!contextLostNotified) {
         contextLostNotified = true
         showNotification({
-          title: t('toast_extension_updated_title'),
-          message: t('toast_extension_updated_message'),
+          title: CONTEXT_LOST_TITLE,
+          message: CONTEXT_LOST_MESSAGE,
           type: "info",
           duration: 10000,
         })
@@ -728,7 +736,7 @@ export class WatchSession {
         title: t('toast_code_manual_copy_title', codeResult.code),
         message: t('toast_code_manual_copy_hint'),
         type: "info",
-        duration: 7000, // Show longer since user needs to manually copy
+        duration: 20000, // The code has to be typed in by hand, so leave time for it
       })
     }
   }
