@@ -159,11 +159,18 @@ export function extractOTPs(input: string, opts: OTPExtractOptions = {}): OTPCan
 
   // A capitalised word can read like a stated code ("your verification
   // code is SECRET. Never share it. Code: 482913"). When the message
-  // also holds a code with digits of the field's length, that one is the
-  // code; letter-only tokens were only admitted for lack of the option.
+  // also states a code with digits of the field's length, that one is
+  // the code; letter-only tokens were only admitted for lack of the
+  // option. A number that is not itself announced as a code ("Customer
+  // ID: 482913") does not displace a stated letter code.
   const hasDigitCodeOfLength =
     alphaLength !== undefined &&
-    plausibleCandidates.some(c => c.code.length === alphaLength && /\d/.test(c.code))
+    plausibleCandidates.some(
+      c =>
+        c.code.length === alphaLength &&
+        /\d/.test(c.code) &&
+        endsWithCodeAnnouncement(text.slice(Math.max(0, c.start - 48), c.start))
+    )
   const viableCandidates =
     hasDigitCodeOfLength && !allowAlphaOnly
       ? plausibleCandidates.filter(c => /\d/.test(c.code))
@@ -739,12 +746,23 @@ const CODE_KEYWORD_SCAN = new RegExp(
 /**
  * What may stand between the keyword and the value it announces: "is",
  * a colon or equals sign, or a linking word followed by a colon
- * ("lautet:", "est :", "je:", "on:", "to:"). Anything else is a sentence about the code
- * ("code request is DENIED", "code request: DENIED"), not a statement
- * of it. The words are listed without accents, as the text is compared
- * after accents have been removed.
+ * ("lautet:", "est :", "je:"). Anything else is a sentence about the
+ * code ("code request is DENIED", "code request: DENIED"), not a
+ * statement of it. The words are listed without accents, as the text is
+ * compared after accents have been removed.
  */
-const ANNOUNCEMENT_GAP = /^\s*(?:is|[:=]|(?:is|ist|lautet|est|es|e|er|ar|jest|je|on|to)\s*[:=])\s*$/iu
+const ANNOUNCEMENT_GAP = /^\s*(?:is|[:=]|(?:is|ist|lautet|est|es|e|er|ar|jest|je)\s*[:=])\s*$/iu
+
+/**
+ * Linking words that are ordinary words in English and therefore count
+ * only after a keyword of their own language: Polish "kod ... to:",
+ * Finnish "...koodi on:". "We sent your code to: JORDAN" is a sentence
+ * about the code.
+ */
+const SCOPED_ANNOUNCEMENT_GAPS: ReadonlyArray<{ gap: RegExp; keyword: RegExp }> = [
+  { gap: /^\s*to\s*[:=]\s*$/iu, keyword: /(?<![\p{L}\p{N}])kod(?![\p{L}\p{N}])/iu },
+  { gap: /^\s*on\s*[:=]\s*$/iu, keyword: /koodi/iu },
+]
 
 /** True when the text ends with a code keyword directly announcing a value. */
 function endsWithCodeAnnouncement(before: string): boolean {
@@ -755,9 +773,11 @@ function endsWithCodeAnnouncement(before: string): boolean {
   }
   if (keywordEnd < 0) return false
   // The matcher may take one boundary character after the keyword.
-  return (
-    ANNOUNCEMENT_GAP.test(normalized.slice(keywordEnd)) ||
-    ANNOUNCEMENT_GAP.test(normalized.slice(keywordEnd - 1))
+  const gaps = [normalized.slice(keywordEnd), normalized.slice(keywordEnd - 1)]
+  if (gaps.some(gap => ANNOUNCEMENT_GAP.test(gap))) return true
+  const keywordContext = normalized.slice(Math.max(0, keywordEnd - 32), keywordEnd)
+  return SCOPED_ANNOUNCEMENT_GAPS.some(
+    scoped => scoped.keyword.test(keywordContext) && gaps.some(gap => scoped.gap.test(gap))
   )
 }
 

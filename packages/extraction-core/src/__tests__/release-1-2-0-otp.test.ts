@@ -52,6 +52,8 @@ describe('letter-only tokens', () => {
       expect(codes('Your verification code request is DENIED', six)).toEqual([])
       expect(codes('Your verification code request: DENIED.', six)).toEqual([])
       expect(codes('Verification code status: CLOSED', six)).toEqual([])
+      expect(codes('We sent your verification code to: JORDAN.', six)).toEqual([])
+      expect(codes('Your verification code arrives on: MONDAY.', six)).toEqual([])
       expect(codes('Your verification code has expired. Status is CLOSED', six)).toEqual([])
     })
 
@@ -65,8 +67,10 @@ describe('letter-only tokens', () => {
 
     it('prefers a code with digits of the field length over a capitalised word', () => {
       expect(codes('Your verification code is SECRET. Never share it. Code: 482913', six)).toEqual(['482913'])
-      expect(codes('Your OTP is URGENT. Use 482913 now.', six)).toEqual(['482913'])
-      // A number of another length does not displace a stated letter code.
+      expect(codes('Your login code is HIDDEN.' + NL + 'Code: 482913', six)).toEqual(['482913'])
+      // A number that is not announced as a code does not displace a
+      // stated letter code, and neither does one of another length.
+      expect(codes('Your verification code is RJKWMW. Customer ID: 482913.', six)[0]).toBe('RJKWMW')
       expect(codes('Your verification code is RJKWMW. It expires in 10 minutes.', six)).toEqual(['RJKWMW'])
     })
 
