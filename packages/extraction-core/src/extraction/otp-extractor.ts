@@ -144,17 +144,30 @@ export function extractOTPs(input: string, opts: OTPExtractOptions = {}): OTPCan
   const ranges = windows.length > 0 ? windows : [{ start: 0, end: text.length, reason: 'fallback-whole' }]
 
   // Extract raw matches in ranges, normalize, and score
+  const alphaLength = anchoredAlphaLength(opts, allowAlnum)
   const rawCandidates = findCandidatesInRanges(text, ranges, {
     allowAlnum,
     allowAlphaOnly,
-    anchoredAlphaLength: anchoredAlphaLength(opts, allowAlnum),
+    anchoredAlphaLength: alphaLength,
     expectedLength: opts.expectedLength,
     allowedNumericLengths: opts.allowedNumericLengths,
   })
 
-  const viableCandidates = rawCandidates
+  const plausibleCandidates = rawCandidates
     .filter(c => isPlausibleOtpCandidate(text, c))
     .filter(c => !usesWeakKeywords || hasWeakOtpCandidateSupport(text, c, opts))
+
+  // A capitalised word can read like a stated code ("your verification
+  // code is SECRET. Never share it. Code: 482913"). When the message
+  // also holds a code with digits of the field's length, that one is the
+  // code; letter-only tokens were only admitted for lack of the option.
+  const hasDigitCodeOfLength =
+    alphaLength !== undefined &&
+    plausibleCandidates.some(c => c.code.length === alphaLength && /\d/.test(c.code))
+  const viableCandidates =
+    hasDigitCodeOfLength && !allowAlphaOnly
+      ? plausibleCandidates.filter(c => /\d/.test(c.code))
+      : plausibleCandidates
   if (viableCandidates.length === 0) return []
 
   // Score each candidate with context signals. The subject counts when
@@ -726,12 +739,12 @@ const CODE_KEYWORD_SCAN = new RegExp(
 /**
  * What may stand between the keyword and the value it announces: "is",
  * a colon or equals sign, or a linking word followed by a colon
- * ("lautet:", "est :"). Anything else is a sentence about the code
+ * ("lautet:", "est :", "je:", "on:", "to:"). Anything else is a sentence about the code
  * ("code request is DENIED", "code request: DENIED"), not a statement
  * of it. The words are listed without accents, as the text is compared
  * after accents have been removed.
  */
-const ANNOUNCEMENT_GAP = /^\s*(?:is|[:=]|(?:is|ist|lautet|est|es|e|er|ar|jest)\s*[:=])\s*$/iu
+const ANNOUNCEMENT_GAP = /^\s*(?:is|[:=]|(?:is|ist|lautet|est|es|e|er|ar|jest|je|on|to)\s*[:=])\s*$/iu
 
 /** True when the text ends with a code keyword directly announcing a value. */
 function endsWithCodeAnnouncement(before: string): boolean {

@@ -90,6 +90,8 @@ describe("isStrictDomainMatch", () => {
       expect(isStrictDomainMatch("docs.google.com", "google.com")).toBe(false)
       expect(isStrictDomainMatch("sites.google.com", "google.com")).toBe(false)
       expect(isStrictDomainMatch("script.google.com", "google.com")).toBe(false)
+      expect(isStrictDomainMatch("customervoice.microsoft.com", "microsoft.com")).toBe(false)
+      expect(isStrictDomainMatch("account.microsoft.com", "microsoft.com")).toBe(true)
       // The owner's own sign-in page is unaffected.
       expect(isStrictDomainMatch("accounts.google.com", "google.com")).toBe(true)
     })

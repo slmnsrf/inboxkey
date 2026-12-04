@@ -58,6 +58,16 @@ describe('letter-only tokens', () => {
     it('accepts one short linking word before a colon', () => {
       expect(codes('Ihr Code lautet: RJKWMW', six)).toEqual(['RJKWMW'])
       expect(codes('Votre code est : RJKWMW', six)).toEqual(['RJKWMW'])
+      expect(codes('Váš ověřovací kód je: RJKWMW', six)).toEqual(['RJKWMW'])
+      expect(codes('Vahvistuskoodi on: RJKWMW', six)).toEqual(['RJKWMW'])
+      expect(codes('Twój kod weryfikacyjny to: RJKWMW', six)).toEqual(['RJKWMW'])
+    })
+
+    it('prefers a code with digits of the field length over a capitalised word', () => {
+      expect(codes('Your verification code is SECRET. Never share it. Code: 482913', six)).toEqual(['482913'])
+      expect(codes('Your OTP is URGENT. Use 482913 now.', six)).toEqual(['482913'])
+      // A number of another length does not displace a stated letter code.
+      expect(codes('Your verification code is RJKWMW. It expires in 10 minutes.', six)).toEqual(['RJKWMW'])
     })
 
     it('rejects a capitalised word on a line written entirely in capitals', () => {

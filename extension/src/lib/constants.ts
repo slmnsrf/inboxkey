@@ -88,4 +88,5 @@ export const USER_CONTENT_HOSTS = new Set<string>([
   'sites.google.com',
   'script.google.com',
   'forms.office.com',
+  'customervoice.microsoft.com',
 ])
