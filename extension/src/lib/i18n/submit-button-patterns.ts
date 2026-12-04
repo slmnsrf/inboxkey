@@ -36,12 +36,17 @@ export const SUBMIT_BUTTON_PATTERNS_BY_LANG: Readonly<Record<string, ReadonlyArr
 /**
  * Dangerous button text patterns by language
  * These patterns indicate a button should NEVER be auto-clicked
+ *
+ * Besides destructive actions this covers the controls that sit next to a
+ * code field and lead away from it: back, skip, not now, another method,
+ * edit or change the address. Clicking one of those after a fill would
+ * discard the code that was just entered.
  */
 export const DANGEROUS_BUTTON_PATTERNS_BY_LANG: Readonly<Record<string, ReadonlyArray<string>>> = Object.freeze({
-  en: ['cancel', 'clear', 'close account', 'deactivate', 'delete', 'delete account', 'delete payment', 'deny', 'log out', 'logout', 'opt out', 'reject', 'remove', 'remove card', 'request new code', 'resend', 'resend code', 'reset password', 'send again', 'sign out', 'signout', 'unsubscribe'],
-  es: ['borrar', 'cancelar', 'cerrar cuenta', 'cerrar sesión', 'desactivar', 'deshacerse', 'eliminar', 'eliminar cuenta', 'eliminar pago', 'enviar de nuevo', 'negar', 'nuevo código', 'rechazar', 'reenviar', 'reenviar código', 'remover tarjeta', 'restablecer contraseña', 'salir'],
-  fr: ['annuler', 'déconnexion', 'désactiver', 'désabonner', 'effacer', 'envoyer à nouveau', 'fermer compte', 'nouveau code', 'refuser', 'rejeter', 'renvoyer', 'renvoyer le code', 'réinitialiser mot de passe', 'retirer carte', 'se déconnecter', 'supprimer', 'supprimer compte', 'supprimer paiement'],
-  de: ['abbrechen', 'ablehnen', 'abmelden', 'ausloggen', 'code erneut anfordern', 'code erneut senden', 'deaktivieren', 'entfernen', 'erneut senden', 'karte entfernen', 'konto löschen', 'konto schließen', 'löschen', 'neuen code', 'passwort zurücksetzen', 'verweigern', 'zahlung löschen', 'zurückweisen'],
+  en: ['again', 'another verification code', 'back', 'cancel', 'change', 'clear', 'close account', 'deactivate', 'delete', 'delete account', 'delete payment', 'deny', 'edit', 'go back', 'another code', 'log out', 'logout', 'new code', 'new verification code', 'not now', 'opt out', 'reject', 'remove', 'remove card', 'request new code', 'resend', 'send code', 'send a code', 'send me a code', 'send the code', 'send verification code', 'send a verification code', 'send the verification code', 'get code', 'get a code', 'resend code', 'reset password', 'send again', 'sign out', 'signout', 'skip', 'try another way', 'unsubscribe', 'use a different method'],
+  es: ['ahora no', 'atrás', 'borrar', 'cambiar', 'cancelar', 'cerrar cuenta', 'cerrar sesión', 'desactivar', 'deshacerse', 'editar', 'eliminar', 'eliminar cuenta', 'eliminar pago', 'enviar de nuevo', 'negar', 'nuevo código', 'omitir', 'rechazar', 'reenviar', 'reenviar código', 'remover tarjeta', 'restablecer contraseña', 'salir', 'volver'],
+  fr: ['annuler', 'déconnexion', 'désactiver', 'désabonner', 'effacer', 'envoyer à nouveau', 'fermer compte', 'ignorer', 'modifier', 'nouveau code', 'pas maintenant', 'refuser', 'rejeter', 'renvoyer', 'renvoyer le code', 'réinitialiser mot de passe', 'retirer carte', 'retour', 'se déconnecter', 'supprimer', 'supprimer compte', 'supprimer paiement'],
+  de: ['abbrechen', 'ablehnen', 'abmelden', 'ausloggen', 'bearbeiten', 'code erneut anfordern', 'code erneut senden', 'deaktivieren', 'entfernen', 'erneut senden', 'karte entfernen', 'konto löschen', 'konto schließen', 'löschen', 'neuen code', 'nicht jetzt', 'passwort zurücksetzen', 'verweigern', 'zahlung löschen', 'zurück', 'zurückweisen', 'ändern', 'überspringen'],
   it: ['annulla', 'chiudi account', 'disiscrivi', 'disattiva', 'disconnetti', 'elimina', 'elimina account', 'elimina pagamento', 'esci', 'invia di nuovo', 'nega', 'nuovo codice', 'reimposta password', 'reinvia', 'reinvia codice', 'rifiuta', 'rimuovi', 'rimuovi carta'],
   pt: ['cancelar', 'desativar', 'desconectar', 'enviar novamente', 'excluir', 'excluir conta', 'excluir pagamento', 'fechar conta', 'negar', 'novo código', 'recusar', 'redefinir senha', 'reenviar', 'reenviar código', 'remover', 'remover cartão', 'sair'],
   nl: ['afmelden', 'annuleren', 'code opnieuw verzenden', 'deactiveren', 'nieuwe code', 'opnieuw verzenden', 'opzeggen', 'uitloggen', 'verwijder', 'verwijder account', 'verwijder betaling', 'wachtwoord resetten', 'weigeren', 'wissen'],
@@ -51,7 +56,7 @@ export const DANGEROUS_BUTTON_PATTERNS_BY_LANG: Readonly<Record<string, Readonly
   no: ['avbryt', 'avmeld', 'avvis', 'deaktiver', 'fjern', 'fjern betaling', 'fjern kort', 'logg ut', 'lukk konto', 'nekt', 'ny kode', 'send på nytt', 'slett', 'slett konto', 'tilbakestill passord'],
   pl: ['anuluj', 'dezaktywuj', 'nowy kod', 'odrzuć', 'rezygnuj', 'usuń', 'usuń konto', 'usuń kartę', 'usuń płatność', 'wyloguj', 'wyślij ponownie', 'zamknij konto', 'zresetuj hasło'],
   cs: ['deaktivovat', 'nový kód', 'odeslat znovu', 'odhlásit', 'odmítnout', 'odhlásit odběr', 'odstranit kartu', 'smazat', 'smazat platbu', 'smazat účet', 'zavřít účet', 'zrušit'],
-  tr: ['devre dışı bırak', 'hesabı sil', 'iptal', 'kapat hesap', 'kartı kaldır', 'kodu tekrar gönder', 'reddet', 'sil', 'tekrar gönder', 'yeni kod', 'ödemeyi sil', 'şifre sıfırla', 'çıkış'],
+  tr: ['atla', 'değiştir', 'devre dışı bırak', 'düzenle', 'geri', 'hesabı sil', 'iptal', 'kapat hesap', 'kartı kaldır', 'kodu tekrar gönder', 'reddet', 'sil', 'tekrar gönder', 'yeni kod', 'ödemeyi sil', 'şifre sıfırla', 'şimdi değil', 'çıkış'],
   ru: ['выйти', 'деактивировать', 'закрыть аккаунт', 'новый код', 'отказаться', 'отклонить', 'отменить', 'отправить код повторно', 'отправить повторно', 'сбросить пароль', 'удалить', 'удалить аккаунт', 'удалить карту', 'удалить платеж'],
   uk: ['видалити', 'видалити акаунт', 'видалити картку', 'видалити платіж', 'вийти', 'відхилити', 'деактивувати', 'закрити акаунт', 'надіслати повторно', 'новий код', 'скасувати', 'скинути пароль'],
   ar: ['إلغاء', 'إلغاء الاشتراك', 'إعادة الإرسال', 'إعادة تعيين كلمة المرور', 'أرسل مرة أخرى', 'تسجيل الخروج', 'حذف', 'حذف الحساب', 'حذف الدفع', 'رفض', 'رمز جديد', 'إزالة البطاقة', 'تعطيل', 'إغلاق الحساب'],

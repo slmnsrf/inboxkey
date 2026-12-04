@@ -69,6 +69,12 @@ export class SessionPoller {
   private executedPolls: Set<string> = new Set();
 
   /**
+   * Resolves once the owner has restored its sessions (see setReadyGate).
+   * Resolved from the start for owners that never set a gate.
+   */
+  private ready: Promise<void> = Promise.resolve();
+
+  /**
    * Creates a new SessionPoller instance.
    *
    * @param {function} onPoll - Callback invoked when a poll fires.
@@ -92,6 +98,25 @@ export class SessionPoller {
     chrome.alarms.onAlarm.addListener((alarm) => {
       void this.onAlarm(alarm);
     });
+  }
+
+  /**
+   * Makes alarm handling wait until the owner has restored its sessions.
+   *
+   * An alarm can be the event that starts the service worker. The alarm
+   * listener is registered synchronously at startup, but the sessions
+   * are read back from storage asynchronously, so the alarm may be
+   * dispatched before the owner has called schedulePolls() for them.
+   * Alarms received in that window wait for `ready`; a rejected promise
+   * counts as ready so alarm handling never stays blocked.
+   *
+   * @param {Promise<unknown>} ready - Settles when restoration finished
+   */
+  public setReadyGate(ready: Promise<unknown>): void {
+    this.ready = ready.then(
+      () => undefined,
+      () => undefined
+    );
   }
 
   /**
@@ -202,6 +227,17 @@ export class SessionPoller {
     const parsed = this.parseAlarmName(alarm.name);
     if (!parsed) {
       console.warn(`[SessionPoller] Invalid alarm name: ${alarm.name}`);
+      return;
+    }
+
+    // The alarm may have woken the worker: let the owner restore its
+    // sessions before deciding whether this poll belongs to one.
+    await this.ready;
+
+    // A session without a schedule is not (or no longer) active. Return
+    // without marking the poll executed, so the marker cannot suppress a
+    // poll of a session that is scheduled later under the same name.
+    if (!this.activeSchedules.has(parsed.sessionId)) {
       return;
     }
 

@@ -73,8 +73,22 @@ export { DOMAIN_ALIASES, WATCH_SESSION_SCORING } from '../matching/scoring-confi
  *             shape + SMS-like/compact-message evidence
  *           - invalidates v4 miss-cache entries for messages like
  *             "tek seferlik sifreniz: 123456"
+ *   '6' - detection reliability pass:
+ *           - letter-only tokens need the explicit allowAlphaOnly
+ *             option, or a capitalised token of the field's exact
+ *             length stated right after a code keyword; an
+ *             alphanumeric charset expectation alone no longer admits
+ *             ordinary words
+ *           - commercial and phone vetoes look at the candidate's own
+ *             shape and wording instead of any nearby everyday word
+ *           - footer penalty is skipped for a code next to its keyword
+ *           - body fallback order is text, then HTML, then subject
+ *           - codes rendered one digit per cell and dash-grouped
+ *             alphanumeric codes ("K7P-2MX") are recognized
+ *           - anchor hrefs are entity-decoded and may be unquoted
+ *           - invalidates v5 miss-cache entries for all of the above
  */
-export const EXTRACTOR_VERSION = '5' as const
+export const EXTRACTOR_VERSION = '6' as const
 
 // ------------------------------
 // Types

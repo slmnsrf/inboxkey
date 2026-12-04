@@ -112,8 +112,13 @@ describe('showSessionChip (delegation wrapper)', () => {
 
     await showSessionChip(field, 20, { onClose })
 
-    // Trigger Escape key - should invoke onClose via field-feedback
+    // Escape with focus elsewhere is not a dismissal
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    expect(onClose).not.toHaveBeenCalled()
+
+    // Escape in the watched field invokes onClose via field-feedback
+    field.focus()
+    field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
 
     expect(onClose).toHaveBeenCalledOnce()
   })

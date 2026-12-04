@@ -6,6 +6,10 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { Window } from 'happy-dom'
 import { findSubmitButton } from '../../src/contents/submit-button-finder'
+import {
+  matchesDangerousPattern,
+  matchesSafePattern,
+} from '../../src/lib/i18n/submit-button-patterns'
 
 describe('Submit Button Finder', () => {
   let window: Window
@@ -273,6 +277,33 @@ describe('Submit Button Finder', () => {
   })
 
   describe('Dangerous pattern blocking', () => {
+    it('should block buttons that request a replacement code', async () => {
+      for (const label of [
+        'Send a new code',
+        'Send another code',
+        'Get a new code',
+        'Send code again',
+        'Send a new verification code',
+        'Send code',
+        'Send verification code',
+        'Send a verification code',
+        'Try again',
+      ]) {
+        document.body.innerHTML = ''
+        const form = document.createElement('form')
+        const field = document.createElement('input')
+        field.type = 'text'
+        const button = document.createElement('button')
+        button.textContent = label
+
+        form.appendChild(field)
+        form.appendChild(button)
+        document.body.appendChild(form)
+
+        expect(await findSubmitButton({ field }), label).toBeNull()
+      }
+    })
+
     it('should block "delete" button', async () => {
       const form = document.createElement('form')
       const field = document.createElement('input')
@@ -959,6 +990,109 @@ describe('Submit Button Finder', () => {
 
         document.body.removeChild(container)
       })
+    })
+  })
+
+  describe('Semantic buttons need a safe label', () => {
+    function formWith(...buttons: HTMLElement[]): HTMLInputElement {
+      const form = document.createElement('form')
+      const field = document.createElement('input')
+      field.type = 'text'
+      form.appendChild(field)
+      for (const button of buttons) {
+        form.appendChild(button)
+      }
+      document.body.appendChild(form)
+      return field
+    }
+
+    function submitButton(label: string): HTMLButtonElement {
+      const button = document.createElement('button')
+      button.type = 'submit'
+      button.textContent = label
+      return button
+    }
+
+    it('should not click a type=submit button whose label is not a known submit label', async () => {
+      // type=submit, first button, same form and close by used to add up
+      // to a passing score without any safe label.
+      const field = formWith(submitButton('Use backup phone'))
+
+      expect(await findSubmitButton({ field })).toBeNull()
+    })
+
+    it('should not click an input[type=submit] without a safe label', async () => {
+      const submitInput = document.createElement('input')
+      submitInput.type = 'submit'
+      submitInput.value = 'Remind me later'
+      const field = formWith(submitInput)
+
+      expect(await findSubmitButton({ field })).toBeNull()
+    })
+
+    it.each([
+      'Back',
+      'Go back',
+      'Back to sign in',
+      'Skip',
+      'Skip and continue',
+      'Not now',
+      'Try another way',
+      'Use a different method',
+      'Edit',
+      'Change email',
+    ])('should never click "%s"', async (label) => {
+      const field = formWith(submitButton(label))
+
+      expect(await findSubmitButton({ field })).toBeNull()
+    })
+
+    it('should still pick the safe button when a back button comes first', async () => {
+      const back = submitButton('Back')
+      const verify = submitButton('Verify')
+      const field = formWith(back, verify)
+
+      expect(await findSubmitButton({ field })).toBe(verify)
+    })
+  })
+
+  describe('Dangerous label patterns', () => {
+    it.each([
+      // English
+      'back', 'go back', 'skip', 'not now', 'try another way', 'use a different method', 'edit', 'change',
+      // German
+      'Zurück', 'Überspringen', 'Nicht jetzt', 'Bearbeiten', 'E-Mail ändern',
+      // French
+      'Retour', 'Ignorer', 'Pas maintenant', 'Modifier',
+      // Spanish
+      'Atrás', 'Volver', 'Omitir', 'Ahora no', 'Editar', 'Cambiar correo',
+      // Turkish
+      'Geri', 'Atla', 'Şimdi değil', 'Düzenle', 'Değiştir',
+    ])('should treat "%s" as dangerous', (label) => {
+      expect(matchesDangerousPattern(label.toLowerCase())).toBe(true)
+    })
+
+    it.each([
+      'Send feedback',
+      'Exchange',
+      'Credit',
+      'Background check',
+      'Verify',
+      'Continue',
+      'Weiter',
+      'Bestätigen',
+      'Suivant',
+      'Continuar',
+      'Devam',
+      'Doğrula',
+    ])('should not treat "%s" as dangerous', (label) => {
+      expect(matchesDangerousPattern(label.toLowerCase())).toBe(false)
+    })
+
+    it('should keep the common submit labels safe', () => {
+      for (const label of ['verify', 'continue', 'weiter', 'suivant', 'continuar', 'devam']) {
+        expect(matchesSafePattern(label)).toBe(true)
+      }
     })
   })
 })

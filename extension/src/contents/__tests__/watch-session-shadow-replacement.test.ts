@@ -111,6 +111,26 @@ describe('watch-session — isShadowReplacement', () => {
     expect(isShadowReplacement(shadow, leader)).toBe(false)
   })
 
+  // ── extra: fields rendered inside a shadow root ──
+  it('allows replacement when both fields live inside a shadow root', () => {
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const shadowRoot = host.attachShadow({ mode: 'open' })
+    const form = document.createElement('form')
+    shadowRoot.appendChild(form)
+
+    const shadow = buildShadowInput(form)
+    const cells = buildVisibleSplitGroup(form)
+    const leader = cells[0]
+
+    // document.contains() does not cross the shadow boundary, although
+    // both inputs are attached to the page.
+    expect(document.contains(leader)).toBe(false)
+    expect(leader.isConnected).toBe(true)
+
+    expect(isShadowReplacement(shadow, leader)).toBe(true)
+  })
+
   // ── extra: not-shadowed oldField ──
   it('returns false when oldField shows no shadow cues (normal input)', () => {
     const form = document.createElement('form')

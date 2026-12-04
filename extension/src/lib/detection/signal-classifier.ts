@@ -55,9 +55,9 @@ export const EMAIL_PATTERNS = [
   /code.*(?:in|von|per).*e-?mail/i,
 
   // French
-  /\b(?:e-?mail|courrier|bo[iî]te\s*(?:de\s*)?r[eé]ception)\b/i,
-  /envoy[eé].*(?:e-?mail|courrier)/i,
-  /code.*(?:dans|par).*(?:e-?mail|courrier)/i,
+  /\b(?:e-?mail|courrier|courriel|bo[iî]te\s*(?:de\s*)?r[eé]ception)\b/i,
+  /envoy[eé].*(?:e-?mail|courrier|courriel)/i,
+  /code.*(?:dans|par).*(?:e-?mail|courrier|courriel)/i,
 
   // Italian
   /\b(?:e-?mail|posta|casella\s*(?:di\s*)?posta)/i,
@@ -156,15 +156,15 @@ export const EMAIL_PATTERNS = [
   /전송.*이메일/i,
   /코드.*이메일/i,
 
-  // Chinese Simplified (电子邮件 = email, 收件箱 = inbox) - remove \b
-  /(?:电子邮件|邮件|收件箱)/i,
+  // Chinese Simplified (电子邮件 = email, 邮箱 = mailbox, 收件箱 = inbox) - remove \b
+  /(?:电子邮件|邮件|邮箱|收件箱)/i,
   /发送.*邮件/i,
   /代码.*邮件/i,
   /请.*查看.*邮件/i,  // "please check email"
   /您的.*邮件/i,  // "your email"
 
-  // Chinese Traditional (電子郵件 = email, 收件匣 = inbox) - remove \b
-  /(?:電子郵件|郵件|收件匣)/i,
+  // Chinese Traditional (電子郵件 = email, 信箱 / 郵箱 = mailbox, 收件匣 = inbox) - remove \b
+  /(?:電子郵件|郵件|信箱|郵箱|收件匣)/i,
   /發送.*郵件/i,
   /代碼.*郵件/i,
   /請.*查看.*郵件/i,  // "please check email"
@@ -191,7 +191,9 @@ const AUTHENTICATOR_PATTERNS = [
   /\b(?:authenticat(?:or|ion)\s*app|auth\s*app)\b/i,
   /\bauth(?:entication)?\s*application\b/i,
   /code\s*(?:from|in).*(?:authenticat|auth\s*app)/i,
-  /(?:open|use|check).*(?:authenticat|auth\s*app)/i,
+  // Word boundaries keep "because", "checkout" and "reopen" from
+  // standing in for the verb.
+  /\b(?:open|use|check)\b.*\b(?:authenticat|auth\s*app)/i,
   // English: "code generator app" with FP guard.
   // Matches X TOTP copy ("Generate a code using your code generator app")
   // while blocking known FP qualifiers via fixed-length negative lookbehinds.
@@ -613,6 +615,9 @@ export function classifyDeliveryChannel(sources: TextSources): ChannelClassifica
     .filter(Boolean)
     .join(' ')
     .toLowerCase()
+    // Typographic apostrophes (U+2018, U+2019) are what real pages use;
+    // the patterns are written with the plain one.
+    .replace(/[\u2018\u2019]/g, "'")
 
   if (!combinedText.trim()) {
     return {

@@ -425,4 +425,83 @@ describe('cooldown-registry', () => {
       }
     });
   });
+
+  describe('rejection signature', () => {
+    const originalLocation = window.location;
+
+    afterEach(() => {
+      (window as any).location = originalLocation;
+    });
+
+    it.each([
+      ['name', (f: HTMLInputElement) => f.setAttribute('name', 'otp')],
+      ['id', (f: HTMLInputElement) => f.setAttribute('id', 'verification-code')],
+      ['type', (f: HTMLInputElement) => f.setAttribute('type', 'tel')],
+      ['autocomplete', (f: HTMLInputElement) => f.setAttribute('autocomplete', 'one-time-code')],
+      ['placeholder', (f: HTMLInputElement) => f.setAttribute('placeholder', 'Enter code')],
+    ])('treats a rejection as expired once the %s changes', (_attribute, change) => {
+      const field = createMockField('test-sig-attr');
+      field.setAttribute('name', 'password');
+      field.setAttribute('type', 'text');
+
+      registry.markRejected(field);
+      expect(registry.isInCooldown(field)).toBe(true);
+
+      change(field);
+      expect(registry.isInCooldown(field)).toBe(false);
+    });
+
+    it('treats a rejection as expired once the page URL changes', () => {
+      delete (window as any).location;
+      (window as any).location = { href: 'https://example.com/account/setup' };
+      const field = createMockField('test-sig-url');
+
+      registry.markRejected(field);
+      expect(registry.isInCooldown(field)).toBe(true);
+
+      (window as any).location.href = 'https://example.com/login/verify';
+      expect(registry.isInCooldown(field)).toBe(false);
+    });
+
+    it('keeps the rejection while the field and URL stay the same', () => {
+      const field = createMockField('test-sig-same');
+      field.setAttribute('name', 'password');
+
+      registry.markRejected(field);
+      field.setAttribute('class', 'focused');
+      field.value = 'abc';
+
+      expect(registry.isInCooldown(field)).toBe(true);
+    });
+
+    it('does not carry a rejection over to a different field at the same position', () => {
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+
+      const first = document.createElement('input');
+      first.type = 'text';
+      first.name = 'password';
+      container.appendChild(first);
+      registry.markRejected(first);
+
+      // A new node takes the same place in the tree (same XPath key).
+      first.remove();
+      const second = document.createElement('input');
+      second.type = 'text';
+      second.name = 'otp';
+      container.appendChild(second);
+
+      expect(registry.isInCooldown(second)).toBe(false);
+      container.remove();
+    });
+
+    it('does not apply the signature to detected fields', () => {
+      const field = createMockField('test-sig-detected');
+
+      registry.markDetected(field);
+      field.setAttribute('placeholder', '123456');
+
+      expect(registry.isInCooldown(field)).toBe(true);
+    });
+  });
 });

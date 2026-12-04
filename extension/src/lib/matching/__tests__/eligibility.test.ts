@@ -5,6 +5,7 @@ import {
   shouldSuppressMatch,
 } from "../eligibility"
 import { domainAffinity, extractETLD } from "../domain-affinity"
+import { DOMAIN_ALIASES } from "../scoring-config"
 
 describe("isStrictDomainMatch", () => {
   describe("exact eTLD+1", () => {
@@ -66,6 +67,47 @@ describe("isStrictDomainMatch", () => {
       // be unsafe without the blocklist.
       expect(extractETLD("victim.github.io")).toBe("github.io")
       expect(isStrictDomainMatch("victim.github.io", "github.io")).toBe(false)
+    })
+
+    it("rejects pages on hosting suffixes known from the public suffix list", () => {
+      // None of these is on the explicit blocklist. Two tenants of one
+      // suffix share a registrable domain, so a sender under the suffix
+      // must not match a page under it.
+      for (const host of [
+        "tenant.workers.dev",
+        "app.herokuapp.com",
+        "project.supabase.co",
+        "home.duckdns.org",
+        "site.onrender.com",
+      ]) {
+        expect(isStrictDomainMatch(host, extractETLD(host)), host).toBe(false)
+      }
+    })
+
+    it("rejects user-authored pages that share the owner's registrable domain", () => {
+      // A form on docs.google.com is written by anyone, but its
+      // registrable domain is the one Google account codes come from.
+      expect(isStrictDomainMatch("docs.google.com", "google.com")).toBe(false)
+      expect(isStrictDomainMatch("sites.google.com", "google.com")).toBe(false)
+      expect(isStrictDomainMatch("script.google.com", "google.com")).toBe(false)
+      expect(isStrictDomainMatch("customervoice.microsoft.com", "microsoft.com")).toBe(false)
+      expect(isStrictDomainMatch("account.microsoft.com", "microsoft.com")).toBe(true)
+      // The owner's own sign-in page is unaffected.
+      expect(isStrictDomainMatch("accounts.google.com", "google.com")).toBe(true)
+    })
+
+    it("treats a host written with the trailing root dot as the same host", () => {
+      expect(isStrictDomainMatch("docs.google.com.", "google.com")).toBe(false)
+      expect(isStrictDomainMatch("DOCS.GOOGLE.COM.", "google.com")).toBe(false)
+      expect(isStrictDomainMatch("tenant.workers.dev.", "workers.dev")).toBe(false)
+      expect(isStrictDomainMatch("victim.github.io.", "github.io")).toBe(false)
+      expect(isStrictDomainMatch("accounts.google.com.", "google.com")).toBe(true)
+    })
+
+    it("keeps pages on an organisation's own subdomains eligible", () => {
+      expect(isStrictDomainMatch("login.example.com", "example.com")).toBe(true)
+      expect(isStrictDomainMatch("acme.my.salesforce.com", "salesforce.com")).toBe(true)
+      expect(isStrictDomainMatch("www.bbc.co.uk", "bbc.co.uk")).toBe(true)
     })
 
     it("rejects vercel.app page", () => {
@@ -264,26 +306,147 @@ describe("isNewArrivalCandidateEligibleForAutofill", () => {
     ).toBe(false)
   })
 
-  it("keeps the email domain-affinity gate for email candidates", () => {
-    expect(
+  describe("strict sender match for email candidates", () => {
+    const emailCandidate = (
+      pageHost: string,
+      senderETLD: string | undefined,
+      extra: { source?: string; siteMatch?: string } = {},
+    ) =>
       isNewArrivalCandidateEligibleForAutofill({
-        siteETLD: "github.com",
+        siteETLD: extractETLD(pageHost),
+        pageHost,
         detectedChannels: ["email"],
         provider: "imap-bridge",
-        senderETLD: "notification.com",
-        source: "GitHub Security Alert",
-      }),
-    ).toBe(true)
+        senderETLD,
+        ...extra,
+      })
 
-    expect(
-      isNewArrivalCandidateEligibleForAutofill({
-        siteETLD: "twitter.com",
-        detectedChannels: ["email"],
-        provider: "imap-bridge",
-        senderETLD: "mailgun.org",
-        source: "Verification code",
-      }),
-    ).toBe(false)
+    it("rejects a sender under a hosting suffix on another tenant's page", () => {
+      expect(emailCandidate("attacker.workers.dev", "workers.dev")).toBe(false)
+      expect(emailCandidate("attacker.herokuapp.com", "herokuapp.com")).toBe(false)
+    })
+
+    it("accepts a sender whose registrable domain equals the page's", () => {
+      expect(emailCandidate("example.com", "example.com")).toBe(true)
+    })
+
+    it("accepts a subdomain page of the sender's registrable domain", () => {
+      expect(emailCandidate("gist.github.com", "github.com")).toBe(true)
+    })
+
+    it("accepts audited aliases in both directions", () => {
+      expect(emailCandidate("login.live.com", "microsoft.com")).toBe(true)
+      expect(emailCandidate("www.dropbox.com", "dropboxmail.com")).toBe(true)
+      expect(emailCandidate("www.dropboxmail.com", "dropbox.com")).toBe(true)
+    })
+
+    it("rejects a public mailbox domain as the sender of an aliased site", () => {
+      // Anyone can send from live.com / outlook.com / hotmail.com, so
+      // they are trusted only as the sign-in page, never as the sender.
+      expect(emailCandidate("account.microsoft.com", "live.com")).toBe(false)
+      expect(emailCandidate("account.microsoft.com", "outlook.com")).toBe(false)
+      expect(emailCandidate("www.xbox.com", "hotmail.com")).toBe(false)
+    })
+
+    it("rejects a public mailbox sender on that provider's own sign-in page", () => {
+      // An exact domain match is no evidence here: the sender could be
+      // any holder of a live.com / outlook.com / hotmail.com address.
+      expect(emailCandidate("login.live.com", "live.com")).toBe(false)
+      expect(emailCandidate("outlook.com", "outlook.com")).toBe(false)
+      expect(emailCandidate("www.hotmail.com", "hotmail.com")).toBe(false)
+      // The provider's own sending domain still matches.
+      expect(emailCandidate("login.live.com", "microsoft.com")).toBe(true)
+    })
+
+    it("accepts tarkov.com for an escapefromtarkov.com sender once the alias is audited", () => {
+      // The alias pair ships with the extraction package. It is injected
+      // here when absent so this test pins the eligibility behaviour
+      // independently of the alias table's contents.
+      const hadAlias = "tarkov.com" in DOMAIN_ALIASES
+      const previous = DOMAIN_ALIASES["tarkov.com"]
+      DOMAIN_ALIASES["tarkov.com"] = "escapefromtarkov.com"
+      try {
+        expect(emailCandidate("www.tarkov.com", "escapefromtarkov.com")).toBe(true)
+        expect(emailCandidate("www.escapefromtarkov.com", "tarkov.com")).toBe(true)
+      } finally {
+        if (hadAlias) {
+          DOMAIN_ALIASES["tarkov.com"] = previous
+        } else {
+          delete DOMAIN_ALIASES["tarkov.com"]
+        }
+      }
+    })
+
+    it("rejects a look-alike page that only shares a token with the sender", () => {
+      expect(emailCandidate("evil-github.com", "github.com")).toBe(false)
+      expect(
+        emailCandidate("evil-github.com", "github.com", {
+          source: "noreply@github.com - Your GitHub verification code",
+        }),
+      ).toBe(false)
+    })
+
+    it("rejects subject-only relations regardless of the sender", () => {
+      for (const sender of ["github.com", "mailgun.org", "secure-login.com", "login.net"]) {
+        expect(
+          emailCandidate("secure-login.net", sender, {
+            source: `noreply@${sender} - Your login code`,
+          }),
+        ).toBe(false)
+      }
+    })
+
+    it("rejects token-overlap matches that were eligible before", () => {
+      // Weak (0.6) affinity: the subject mentions the site name. Useful
+      // for ranking in the popup, never enough to reach the page.
+      expect(
+        domainAffinity("github.com", "notification.com", "GitHub Security Alert"),
+      ).toBe(0.6)
+      expect(
+        emailCandidate("github.com", "notification.com", {
+          source: "GitHub Security Alert",
+        }),
+      ).toBe(false)
+    })
+
+    it("rejects unrelated senders", () => {
+      expect(
+        emailCandidate("twitter.com", "mailgun.org", { source: "Verification code" }),
+      ).toBe(false)
+    })
+
+    it("rejects candidates without a sender domain, even when a link domain matches", () => {
+      expect(emailCandidate("example.com", undefined)).toBe(false)
+      expect(emailCandidate("example.com", "")).toBe(false)
+      expect(
+        emailCandidate("example.com", undefined, { siteMatch: "example.com" }),
+      ).toBe(false)
+    })
+
+    it("rejects pages on shared hosting suffixes", () => {
+      expect(emailCandidate("victim.github.io", "github.io")).toBe(false)
+      expect(emailCandidate("myapp.vercel.app", "vercel.app")).toBe(false)
+    })
+
+    it("applies the same rule in hybrid email plus SMS sessions", () => {
+      expect(
+        isNewArrivalCandidateEligibleForAutofill({
+          siteETLD: "github.com",
+          detectedChannels: ["email", "sms"],
+          provider: "imap-bridge",
+          senderETLD: "notification.com",
+          source: "GitHub Security Alert",
+        }),
+      ).toBe(false)
+      expect(
+        isNewArrivalCandidateEligibleForAutofill({
+          siteETLD: "github.com",
+          detectedChannels: ["email", "sms"],
+          provider: "imap-bridge",
+          senderETLD: "github.com",
+        }),
+      ).toBe(true)
+    })
   })
 
   it("preserves legacy SMS-only persisted candidates without provider metadata", () => {

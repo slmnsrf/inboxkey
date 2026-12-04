@@ -29,7 +29,39 @@ export const DOMAIN_ALIASES: Record<string, string> = {
   "live.com": "microsoft.com",
   "outlook.com": "microsoft.com",
   "hotmail.com": "microsoft.com",
+  "microsoftonline.com": "microsoft.com",
+  "xbox.com": "microsoft.com",
+  // Same-owner pairs: the sign-in page and the sending domain belong to
+  // one company. Two aliases of one canonical domain also match each
+  // other, so only add a domain when every address under it is operated
+  // by that company and every page under it is written by that company.
+  // Left out on purpose: public mailbox domains, and domains that serve
+  // pages or files authored by their users (office.com hosts Forms,
+  // discordapp.com hosts uploaded attachments).
+  "tarkov.com": "escapefromtarkov.com",
+  "battlestategames.com": "escapefromtarkov.com",
+  "twitter.com": "x.com",
+  "facebookmail.com": "facebook.com",
+  "steamcommunity.com": "steampowered.com",
+  "chatgpt.com": "openai.com",
+  "claude.ai": "anthropic.com",
+  "notion.com": "notion.so",
 };
+
+/**
+ * Alias domains that are trusted as the SITE side of a pair only.
+ *
+ * These are public mailbox domains: anyone can own an address under
+ * them, so mail sent from one is never evidence that it came from the
+ * company behind the sign-in page. They stay in DOMAIN_ALIASES so a
+ * sign-in page on, for example, login.live.com still matches mail from
+ * microsoft.com, but a sender on one of them never alias-matches.
+ */
+export const SITE_ONLY_ALIAS_DOMAINS: ReadonlySet<string> = new Set([
+  "live.com",
+  "outlook.com",
+  "hotmail.com",
+]);
 
 /**
  * Core scoring configuration for watch session matching algorithm.

@@ -45,8 +45,8 @@
  * @module lib/matching/domain-affinity
  */
 
-import { getDomain } from "tldts";
-import { DOMAIN_ALIASES } from "./scoring-config.js";
+import { getDomain, getDomainWithoutSuffix } from "tldts";
+import { DOMAIN_ALIASES, SITE_ONLY_ALIAS_DOMAINS } from "./scoring-config.js";
 
 /**
  * Extracts the effective top-level domain plus one label (eTLD+1)
@@ -109,6 +109,12 @@ export function isAliasMatch(
   siteDomain: string,
   senderDomain: string
 ): boolean {
+  // A public mailbox domain is never a trusted sender alias: anyone can
+  // send from it. It may still appear as the site side of a pair.
+  if (SITE_ONLY_ALIAS_DOMAINS.has(senderDomain)) {
+    return false;
+  }
+
   // Check if senderDomain is in the aliases for siteDomain
   const canonicalSite = DOMAIN_ALIASES[siteDomain];
   if (canonicalSite && canonicalSite === senderDomain) {
@@ -170,9 +176,10 @@ function tokenize(text: string): string[] {
 /**
  * Calculates token overlap score between site domain and sender/subject.
  *
- * This function checks if any tokens from the site domain (excluding TLD) appear
- * in either the sender domain or email subject. This helps catch cases where
- * services use different domains but include identifying tokens.
+ * This function checks if any tokens from the site's registrable label (the
+ * part before the public suffix) appear in either the sender domain or email
+ * subject. This helps catch cases where services use different domains but
+ * include identifying tokens.
  *
  * @param siteETLD - The site domain in eTLD+1 format (e.g., "github.com")
  * @param senderETLD - The sender domain in eTLD+1 format (e.g., "notifications.com")
@@ -185,7 +192,11 @@ function tokenize(text: string): string[] {
  *
  * @example
  * // Token "battlestate" in both domains
- * tokenOverlap("battlestategames.com", "battlestate-support.com", "") // returns 1
+ * tokenOverlap("battlestate.com", "battlestate-support.com", "") // returns 1
+ *
+ * @example
+ * // Public-suffix labels are never tokens
+ * tokenOverlap("hepsiburada.com.tr", "amazon.com", "") // returns 0
  *
  * @example
  * // No overlap
@@ -196,16 +207,15 @@ export function tokenOverlap(
   senderETLD: string,
   subject: string = ""
 ): number {
-  // Extract site domain without TLD
-  // e.g., "github.com" → "github"
-  const siteParts = siteETLD.split(".");
-  const siteWithoutTLD =
-    siteParts.length > 1
-      ? siteParts.slice(0, -1).join(".")
-      : siteETLD;
+  // Site tokens come from the registrable label only, e.g.
+  // "github.com" → "github", "shop.example.com.au" → "example".
+  // Dropping just the last label left "com" / "co" behind for multi-part
+  // public suffixes, so "hepsiburada.com.tr" overlapped every ".com"
+  // sender. Hosts without a public suffix ("localhost") are used whole.
+  const siteLabel = getDomainWithoutSuffix(siteETLD.toLowerCase().trim()) ?? siteETLD;
 
   // Tokenize all inputs
-  const siteTokens = tokenize(siteWithoutTLD);
+  const siteTokens = tokenize(siteLabel);
   const senderTokens = tokenize(senderETLD);
   const subjectTokens = tokenize(subject);
 

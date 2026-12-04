@@ -6,6 +6,9 @@
  *
  * Bug: Previously only checked chars.length < fillableInputs.length,
  * allowing silent truncation when code was longer than inputs.
+ *
+ * Groups whose cells each take more than one character (for example
+ * 4 cells of 2) are filled cell by cell with that many characters.
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
@@ -52,13 +55,13 @@ describe('split autofill shape contract', () => {
     vi.useRealTimers()
   })
 
-  function createSplitGroup(count: number): HTMLInputElement[] {
+  function createSplitGroup(count: number, maxLength: number = 1): HTMLInputElement[] {
     const container = document.createElement('div')
     const inputs: HTMLInputElement[] = []
     for (let i = 0; i < count; i++) {
       const input = document.createElement('input') as HTMLInputElement
       input.type = 'text'
-      input.maxLength = 1
+      input.maxLength = maxLength
       input.id = `otp-${i}`
       vi.spyOn(input, 'getBoundingClientRect').mockReturnValue({
         width: 40, height: 30, top: 100, left: 50 + i * 50,
@@ -158,6 +161,65 @@ describe('split autofill shape contract', () => {
 
     expect(result).toBe(false)
   })
+
+  it('should fill two characters per cell when 4 cells share maxLength=2', async () => {
+    const inputs = createSplitGroup(4, 2)
+    vi.mocked(detectSplitInputGroup).mockReturnValue({
+      inputs,
+      representative: inputs[0],
+      pattern: 'adjacent-siblings',
+    })
+
+    const result = await autofillCode({ code: '12345678', field: inputs[0] })
+
+    expect(result).toBe(true)
+    expect(inputs.map(input => input.value)).toEqual(['12', '34', '56', '78'])
+    expect(inputs.every(input => input.getAttribute('data-inboxkey-filled') === 'true')).toBe(true)
+  })
+
+  it('should still fill one character per cell when the code length equals the cell count', async () => {
+    // Cells that each accept a pasted full code (maxLength = cell count).
+    const inputs = createSplitGroup(6, 6)
+    vi.mocked(detectSplitInputGroup).mockReturnValue({
+      inputs,
+      representative: inputs[0],
+      pattern: 'adjacent-siblings',
+    })
+
+    const result = await autofillCode({ code: '123456', field: inputs[0] })
+
+    expect(result).toBe(true)
+    expect(inputs.map(input => input.value)).toEqual(['1', '2', '3', '4', '5', '6'])
+  })
+
+  it('should reject a code that fits neither one nor maxLength characters per cell', async () => {
+    const inputs = createSplitGroup(4, 2)
+    vi.mocked(detectSplitInputGroup).mockReturnValue({
+      inputs,
+      representative: inputs[0],
+      pattern: 'adjacent-siblings',
+    })
+
+    const result = await autofillCode({ code: '123456', field: inputs[0] })
+
+    expect(result).toBe(false)
+    expect(inputs.every(input => input.value === '')).toBe(true)
+  })
+
+  it('should count only fillable cells when filling several characters per cell', async () => {
+    const inputs = createSplitGroup(5, 2)
+    inputs[4].disabled = true
+    vi.mocked(detectSplitInputGroup).mockReturnValue({
+      inputs,
+      representative: inputs[0],
+      pattern: 'adjacent-siblings',
+    })
+
+    const result = await autofillCode({ code: 'AB12CD34', field: inputs[0] })
+
+    expect(result).toBe(true)
+    expect(inputs.map(input => input.value)).toEqual(['AB', '12', 'CD', '34', ''])
+  })
 })
 
 describe('deriveExpectedShape (real function)', () => {
@@ -218,29 +280,66 @@ describe('deriveExpectedShape (real function)', () => {
     expect(shape.length).toBe(6)
   })
 
-  it('should use maxLength directly for maxLength=2 split group (autofill only supports 1-char-per-box)', () => {
+  it('should multiply cells by maxLength for a maxLength=2 split group (4 x 2 -> 8)', () => {
     const inputs = createSplitGroup(4, 2)
     vi.mocked(detectSplitInputGroup).mockReturnValue({
       inputs,
       representative: inputs[0],
-      pattern: 'maxlength-1',
+      pattern: 'adjacent-siblings',
     })
 
-    // maxLength=2 is NOT multiplied because autofill writes 1 char per box
     const shape = deriveExpectedShape(inputs[0])
-    expect(shape.length).toBe(2)
+    expect(shape.length).toBe(8)
   })
 
-  it('should use maxLength directly for maxLength=3 split group', () => {
+  it('should multiply cells by maxLength for a maxLength=3 split group (4 x 3 -> 12)', () => {
     const inputs = createSplitGroup(4, 3)
     vi.mocked(detectSplitInputGroup).mockReturnValue({
       inputs,
       representative: inputs[0],
-      pattern: 'maxlength-1',
+      pattern: 'adjacent-siblings',
     })
 
     const shape = deriveExpectedShape(inputs[0])
-    expect(shape.length).toBe(3)
+    expect(shape.length).toBe(12)
+  })
+
+  it('should give the same length from any cell of a multi-character group', () => {
+    const inputs = createSplitGroup(4, 2)
+    vi.mocked(detectSplitInputGroup).mockReturnValue({
+      inputs,
+      representative: inputs[0],
+      pattern: 'adjacent-siblings',
+    })
+
+    expect(deriveExpectedShape(inputs[3]).length).toBe(8)
+  })
+
+  it('should use the cell count when every cell accepts the whole code (6 cells, maxLength=6)', () => {
+    // Paste-friendly widgets give every cell maxLength = cell count. The
+    // code is still one character per cell, not 36 characters.
+    const inputs = createSplitGroup(6, 6)
+    vi.mocked(detectSplitInputGroup).mockReturnValue({
+      inputs,
+      representative: inputs[0],
+      pattern: 'adjacent-siblings',
+    })
+
+    const shape = deriveExpectedShape(inputs[0])
+    expect(shape.length).toBe(6)
+  })
+
+  it('should keep the leader length for an asymmetric-leader group', () => {
+    const inputs = createSplitGroup(6, 1)
+    inputs[0].maxLength = 6
+    vi.mocked(detectSplitInputGroup).mockReturnValue({
+      inputs,
+      representative: inputs[0],
+      pattern: 'asymmetric-leader',
+    })
+
+    expect(deriveExpectedShape(inputs[0]).length).toBe(6)
+    expect(deriveExpectedShape(inputs[2]).length).toBe(6)
   })
 
   it('should use groupSize for unset maxLength split group (e.g., Microsoft)', () => {
@@ -273,11 +372,71 @@ describe('deriveExpectedShape (real function)', () => {
     expect(shape.charset).toBe('digits')
   })
 
-  it('should default to alnum charset', () => {
+  it('should leave charset undefined when the field gives no hint', () => {
     const field = createField({ maxLength: 6 })
     vi.mocked(detectSplitInputGroup).mockReturnValue(null)
 
     const shape = deriveExpectedShape(field)
-    expect(shape.charset).toBe('alnum')
+    expect(shape.charset).toBeUndefined()
+  })
+
+  it('should not use the size attribute as a length (browser default is 20)', () => {
+    const field = createField({ size: 20 })
+    vi.mocked(detectSplitInputGroup).mockReturnValue(null)
+
+    const shape = deriveExpectedShape(field)
+    expect(shape.length).toBeUndefined()
+  })
+
+  it('should detect numeric charset from inputmode=numeric', () => {
+    const field = createField({ maxLength: 6, inputMode: 'numeric' })
+    vi.mocked(detectSplitInputGroup).mockReturnValue(null)
+
+    expect(deriveExpectedShape(field).charset).toBe('digits')
+  })
+
+  it.each([
+    '[0-9]{6}',
+    '[0-9]*',
+    '\\d{6}',
+    '\\d*',
+    '^\\d{4,8}$',
+    '([0-9]{3})-?([0-9]{3})',
+    '[\\d]{6}',
+  ])('should detect numeric charset from the digit-only pattern %s', (pattern) => {
+    const field = createField({ maxLength: 6, pattern })
+    vi.mocked(detectSplitInputGroup).mockReturnValue(null)
+
+    expect(deriveExpectedShape(field).charset).toBe('digits')
+  })
+
+  it.each([
+    '[A-Za-z0-9]{6}',
+    '[0-9a-z]+',
+    '[0-9][A-Z]{5}',
+    '\\w{6}',
+    '[a-fA-F0-9]{8}',
+  ])('should detect alnum charset from the letter class in %s', (pattern) => {
+    const field = createField({ maxLength: 8, pattern })
+    vi.mocked(detectSplitInputGroup).mockReturnValue(null)
+
+    expect(deriveExpectedShape(field).charset).toBe('alnum')
+  })
+
+  it.each(['.{6}', '\\S+', '123456'])(
+    'should leave charset undefined for the unspecific pattern %s',
+    (pattern) => {
+      const field = createField({ maxLength: 6, pattern })
+      vi.mocked(detectSplitInputGroup).mockReturnValue(null)
+
+      expect(deriveExpectedShape(field).charset).toBeUndefined()
+    }
+  )
+
+  it('should prefer the numeric input mode over a pattern with letters', () => {
+    const field = createField({ maxLength: 6, inputMode: 'numeric', pattern: '[A-Z0-9]{6}' })
+    vi.mocked(detectSplitInputGroup).mockReturnValue(null)
+
+    expect(deriveExpectedShape(field).charset).toBe('digits')
   })
 })

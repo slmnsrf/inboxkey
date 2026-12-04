@@ -44,6 +44,25 @@ export interface URLValidationResult {
 }
 
 /**
+ * Route paths of a URL: the pathname, plus the hash when it is used as
+ * a client-side route ("#/mfa/setup"). The query string is left out, so
+ * "?next=/setup" on a sign-in page is not read as a setup route and
+ * "/enroll?step=2" still ends at "/enroll". A value that does not parse
+ * as a URL is returned unchanged.
+ */
+function getRoutePaths(url: string): string[] {
+  try {
+    const parsed = new URL(url)
+    const paths = [parsed.pathname]
+    const hashRoute = parsed.hash.match(/^#!?(\/[^?]*)/)
+    if (hashRoute) paths.push(hashRoute[1])
+    return paths
+  } catch {
+    return [url]
+  }
+}
+
+/**
  * Check if current URL indicates a setup/configuration page
  */
 export function isSetupPage(
@@ -54,8 +73,11 @@ export function isSetupPage(
     return { isSetupPage: false, url }
   }
 
-  // Check setup patterns
-  const matchedPattern = SETUP_URL_PATTERNS.find((pattern) => pattern.test(url))
+  // Check setup patterns against the route path only
+  const paths = getRoutePaths(url)
+  const matchedPattern = SETUP_URL_PATTERNS.find((pattern) =>
+    paths.some((path) => pattern.test(path))
+  )
 
   return {
     isSetupPage: !!matchedPattern,

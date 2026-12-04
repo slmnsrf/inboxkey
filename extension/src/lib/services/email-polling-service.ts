@@ -20,7 +20,7 @@
 
 import { extractFromEmail, EXTRACTOR_VERSION } from '@inboxkey/extraction-core'
 import { SCORE_POPUP } from '@/lib/popup/popup-config'
-import { SeenMessageStore, HIT_TTL_MS, MISS_TTL_MS } from './seen-message-store'
+import { HIT_TTL_MS, MISS_TTL_MS, seenKeyPrefix, type SeenStoreLike } from './seen-message-store'
 import {
   appendEntries as appendDebugEntries,
   buildBodyPreview,
@@ -168,7 +168,13 @@ export class EmailPollingService {
   // @ts-expect-error: Reserved for future rate limiting
   private lastPollEpochMs = 0
 
-  constructor(adapters: ProviderAdapter[] = [], private seenStore?: SeenMessageStore) {
+  /**
+   * @param seenStore Decides which messages this service skips. The
+   *   caller picks the scope: the popup passes the shared persisted
+   *   store, a watch session passes its own short-lived set so that one
+   *   session reading a message never hides it from another session.
+   */
+  constructor(adapters: ProviderAdapter[] = [], private seenStore?: SeenStoreLike) {
     this.adapters = adapters.slice()
   }
 
@@ -276,7 +282,7 @@ export class EmailPollingService {
           // version bump invalidates miss-cached entries automatically -
           // an updated extractor takes effect on the next poll instead of
           // being shadowed by stale "no-candidate" entries from before.
-          const seenKey = `${ad.mailboxId}:${msg.id}:v${EXTRACTOR_VERSION}`
+          const seenKey = `${seenKeyPrefix(ad.mailboxId, msg.id)}v${EXTRACTOR_VERSION}`
           const alreadySeen = this.seenStore
             ? await this.seenStore.hasSeen(seenKey)
             : this.seenMessageIds.has(seenKey)
@@ -329,7 +335,7 @@ export class EmailPollingService {
             continue
           }
 
-          // Choose the better of OTP or link by their own score
+          // Top OTP and top link, each judged by its own score
           const topOtp = ext.otps && ext.otps[0]
           const topLink = ext.links && ext.links[0]
 
@@ -395,10 +401,15 @@ export class EmailPollingService {
                   }
                 : undefined,
             }
-            if (otpScore >= linkScore && topOtp) {
+            // An email can carry both a code and a sign-in link. Keep
+            // each one that passes the gate on its own score, so a
+            // higher-scoring link never hides the code from a page
+            // that is waiting for one (and the popup can offer both).
+            if (topOtp && otpScore >= minScore) {
               const kind = topOtp.charset
               rec.code = { value: topOtp.code, kind, score: otpScore }
-            } else if (topLink) {
+            }
+            if (topLink && linkScore >= minScore) {
               rec.link = { href: topLink.href, domain: topLink.domain, score: linkScore }
             }
             results.push(rec)

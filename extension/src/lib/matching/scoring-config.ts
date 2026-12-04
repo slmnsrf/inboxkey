@@ -8,5 +8,6 @@
 
 export {
   DOMAIN_ALIASES,
+  SITE_ONLY_ALIAS_DOMAINS,
   WATCH_SESSION_SCORING,
 } from '@inboxkey/extraction-core'

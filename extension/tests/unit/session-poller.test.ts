@@ -167,6 +167,83 @@ describe("SessionPoller", () => {
     });
   });
 
+  describe("Alarm before the owner restored its sessions", () => {
+    it("waits for the ready gate, then runs the poll once", async () => {
+      vi.useFakeTimers();
+      await poller.initialize();
+
+      let markReady!: () => void;
+      poller.setReadyGate(new Promise<void>((resolve) => { markReady = resolve; }));
+
+      const sessionId = "restored-session";
+      const startedAt = Date.now() - 5000;
+      const alarmListener = alarmListeners[0];
+
+      // The alarm that woke the worker arrives first.
+      const handled = alarmListener({
+        name: `session-poll-${sessionId}-1`,
+        scheduledTime: startedAt + 5000,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onPollMock).not.toHaveBeenCalled();
+
+      // The owner restores the session (re-creating the timers), then
+      // reports ready.
+      poller.schedulePolls(sessionId, startedAt, [0, 5000]);
+      markReady();
+      await handled;
+      await vi.runAllTimersAsync();
+
+      const callsForSecondPoll = onPollMock.mock.calls.filter(
+        ([id, index]) => id === sessionId && index === 1
+      );
+      expect(callsForSecondPoll).toHaveLength(1);
+
+      vi.useRealTimers();
+    });
+
+    it("does not run or mark a poll for a session it does not know", async () => {
+      vi.useFakeTimers();
+      await poller.initialize();
+
+      const sessionId = "unknown-session";
+      const alarmListener = alarmListeners[0];
+
+      await alarmListener({
+        name: `session-poll-${sessionId}-0`,
+        scheduledTime: Date.now(),
+      });
+      expect(onPollMock).not.toHaveBeenCalled();
+
+      // The index was not marked executed: when the session is scheduled
+      // afterwards, its poll still runs.
+      poller.schedulePolls(sessionId, Date.now(), [0]);
+      await vi.runAllTimersAsync();
+      expect(onPollMock).toHaveBeenCalledTimes(1);
+      expect(onPollMock).toHaveBeenCalledWith(sessionId, 0);
+
+      vi.useRealTimers();
+    });
+
+    it("treats a failed restoration as ready so later alarms are not stuck", async () => {
+      await poller.initialize();
+      poller.setReadyGate(Promise.reject(new Error("storage unavailable")));
+
+      const sessionId = "after-failed-restore";
+      poller.schedulePolls(sessionId, Date.now() + 60_000, [0]);
+
+      alarmListeners[0]({
+        name: `session-poll-${sessionId}-0`,
+        scheduledTime: Date.now(),
+      });
+
+      await vi.waitFor(() => {
+        expect(onPollMock).toHaveBeenCalledWith(sessionId, 0);
+      });
+      poller.cancelPolls(sessionId);
+    });
+  });
+
   describe("Error handling", () => {
     it("should handle invalid alarm names gracefully", async () => {
       await poller.initialize();

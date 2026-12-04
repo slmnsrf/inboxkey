@@ -173,22 +173,48 @@ export class PopupCacheManager {
   }
 
   /**
-   * Update cache with new codes from email extraction (V2).
-   * Called by EmailPollingService after successful extraction.
+   * Add newly extracted codes and links to the cache (V2).
+   * Called after a poll found candidates.
+   *
+   * A poll only reports the messages it has not processed before, so the
+   * new items are merged with the ones already cached instead of
+   * replacing them. State the user created on an existing item (usedAt,
+   * openedAt, seenAt) survives when the same item is added again.
    *
    * V2 Pipeline:
    * 1. Convert StoredCode[] -> PopupItem[]
-   * 2. Filter: fresh + safe + score threshold
+   * 2. Merge with existing items (minus items of removed mailboxes)
    * 3. Deduplicate: canonical keys
-   * 4. Sort: priority scoring
-   * 5. Slice: MAX_ITEMS
-   * 6. Store only items[] (legacy arrays derived on read)
+   * 4. Filter: fresh + safe + score threshold
+   * 5. Sort: priority scoring
+   * 6. Slice: MAX_ITEMS
+   * 7. Store only items[] (legacy arrays derived on read)
+   *
+   * To discard the current items use warmCache(), which replaces.
    */
   async updateWithNewCodes(
     storedCodes: StoredCode[],
     mailboxCount: number,
     mailboxes?: Mailbox[],
     currentTabDomain?: string
+  ): Promise<void> {
+    // Make sure the persisted cache is loaded (cold start), then read
+    // this.cache synchronously in applyItems so two overlapping updates
+    // each build on the other's result.
+    await this.getInternalCache()
+    await this.applyItems(storedCodes, mailboxCount, mailboxes, currentTabDomain, true)
+  }
+
+  /**
+   * Shared pipeline behind updateWithNewCodes (merge) and warmCache
+   * (replace). Synchronous up to the save, see updateWithNewCodes.
+   */
+  private applyItems(
+    storedCodes: StoredCode[],
+    mailboxCount: number,
+    mailboxes: Mailbox[] | undefined,
+    currentTabDomain: string | undefined,
+    mergeWithExisting: boolean
   ): Promise<void> {
     const now = Date.now()
 
@@ -197,21 +223,28 @@ export class PopupCacheManager {
       this.updateMailboxCache(mailboxes)
     }
 
-    // Step 1: Convert StoredCode[] -> PopupItem[]
-    const allItems: PopupItem[] = storedCodes.map((stored) =>
+    const newItems: PopupItem[] = storedCodes.map((stored) =>
       this.convertStoredCodeToPopupItem(stored)
     )
 
-    // Step 2: Apply filtering pipeline (fresh + safe + score threshold)
-    const freshItems = filterPopupItems(allItems, now)
+    // New items first: on a canonical-key tie dedupeByKey keeps the first
+    // of equally recent items and copies the usage timestamps over.
+    let allItems = newItems
+    if (mergeWithExisting) {
+      let existing = this.cache?.items ?? []
+      if (mailboxes) {
+        const connected = new Set(mailboxes.map((m) => m.id))
+        existing = existing.filter((item) => {
+          const mailboxId = this.getMailboxIdFromItemId(item.id)
+          return !mailboxId || mailboxId === 'unknown' || connected.has(mailboxId)
+        })
+      }
+      allItems = [...newItems, ...existing]
+    }
 
-    // Step 3: Canonical deduplication
-    const dedupedItems = dedupeByKey(freshItems)
-
-    // Step 4: Priority sorting
-    const sortedItems = sortByPriority(dedupedItems, now, currentTabDomain)
-
-    // Step 5: Slice unified list to MAX_ITEMS
+    const dedupedItems = dedupeByKey(allItems)
+    const freshItems = filterPopupItems(dedupedItems, now)
+    const sortedItems = sortByPriority(freshItems, now, currentTabDomain)
     const topItems = sortedItems.slice(0, MAX_ITEMS)
 
     // Build internal cache with only items[]
@@ -222,7 +255,7 @@ export class PopupCacheManager {
       ts: now,
     }
 
-    await this.saveCache(cache)
+    return this.saveCache(cache)
   }
 
   /**
@@ -279,14 +312,16 @@ export class PopupCacheManager {
   }
 
   /**
-   * Warm cache from encrypted storage (preload on unlock).
+   * Replace the cache contents with the given codes. Used when the
+   * current items must not survive: clearing the cache and adding or
+   * removing a mailbox. Unlike updateWithNewCodes() nothing is merged.
    */
   async warmCache(
     recentCodes: StoredCode[],
     mailboxCount: number,
     mailboxes?: Mailbox[]
   ): Promise<void> {
-    await this.updateWithNewCodes(recentCodes, mailboxCount, mailboxes)
+    await this.applyItems(recentCodes, mailboxCount, mailboxes, undefined, false)
   }
 
   /**
@@ -522,13 +557,16 @@ export class PopupCacheManager {
    * Extract mailbox email from PopupItem ID
    */
   private getMailboxEmail(itemId: string): string | undefined {
-    const parts = itemId.split(':')
-    if (parts.length >= 2) {
-      const mailboxId = parts[1]
-      const mailbox = this.mailboxCache.get(mailboxId)
-      return mailbox?.email
-    }
-    return undefined
+    const mailboxId = this.getMailboxIdFromItemId(itemId)
+    return mailboxId ? this.mailboxCache.get(mailboxId)?.email : undefined
+  }
+
+  /**
+   * Item IDs are `providerId:mailboxId:timestamp`; return the middle part.
+   */
+  private getMailboxIdFromItemId(itemId: string): string | undefined {
+    const parts = typeof itemId === 'string' ? itemId.split(':') : []
+    return parts.length >= 2 ? parts[1] : undefined
   }
 
   /**

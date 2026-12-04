@@ -94,7 +94,7 @@ export function extractOTPs(input: string, opts: OTPExtractOptions = {}): OTPCan
   // any Latin character precomposed in NFC stays single-code-unit through
   // `normalizeKeywordText`, keeping window/candidate offsets aligned.
   const { text: rawText } = toPlainText(input)
-  const text = rawText.normalize('NFC')
+  const text = joinSpacedDigits(rawText).normalize('NFC')
   const keywordText = normalizeKeywordText(text)
 
   // If there are no strong keywords at all in the whole message,
@@ -147,22 +147,45 @@ export function extractOTPs(input: string, opts: OTPExtractOptions = {}): OTPCan
   const rawCandidates = findCandidatesInRanges(text, ranges, {
     allowAlnum,
     allowAlphaOnly,
+    anchoredAlphaLength: anchoredAlphaLength(opts, allowAlnum),
     expectedLength: opts.expectedLength,
     allowedNumericLengths: opts.allowedNumericLengths,
   })
 
-  const viableCandidates = rawCandidates
+  const plausibleCandidates = rawCandidates
     .filter(c => isPlausibleOtpCandidate(text, c))
     .filter(c => !usesWeakKeywords || hasWeakOtpCandidateSupport(text, c, opts))
+
+  // "Security code: PLEASE, enter 482913 to sign in." A capitalised word
+  // and a code with digits of the same length in one sentence: the one
+  // with digits is the code. A number in another sentence ("Customer ID:
+  // 482913.") says nothing about the word.
+  const viableCandidates = allowAlphaOnly
+    ? plausibleCandidates
+    : plausibleCandidates.filter(
+        c =>
+          /\d/.test(c.code) ||
+          !plausibleCandidates.some(
+            other =>
+              /\d/.test(other.code) &&
+              other.code.length === c.code.length &&
+              inSameSentence(text, c, other)
+          )
+      )
   if (viableCandidates.length === 0) return []
 
-  // Score each candidate with context signals
-  const subject = (opts.subject || '').toLowerCase()
+  // Score each candidate with context signals. The subject counts when
+  // it carries a real OTP keyword in any supported language; substring
+  // hits inside unrelated words ("decoded", "hotpot") do not.
+  const subjectBoost = hasOtpKeyword(opts.subject || '') ? 0.08 : 0
   const scored: OTPCandidate[] = viableCandidates.map(c => {
     const base = baseScore(c, opts)
     const near = nearestKeywordSignal(keywordText, c, kwRegex)
-    const footer = footerPenalty(text, c)
-    const subjectBoost = subject.includes('code') || subject.includes('otp') || subject.includes('verification') ? 0.08 : 0
+    // A code that sits right next to its keyword is the message's
+    // payload even when a help/support line follows it.
+    const footer = near.distance <= FOOTER_PENALTY_MIN_KEYWORD_DISTANCE
+      ? { applies: false }
+      : footerPenalty(text, c)
 
     let confidence = base + near.score + subjectBoost
     if (usesWeakKeywords) confidence -= 0.14
@@ -194,7 +217,7 @@ export function extractOTPs(input: string, opts: OTPExtractOptions = {}): OTPCan
 
   // Filter: high precision; drop anything below threshold or looking like a phone/order
   const precise = scored
-    .filter(isNotPhoneLike)
+    .filter(c => isNotPhoneLike(c, text))
     .filter(isNotContactMetadata)
     .filter(c => isNotTransactionReference(c, text))
     .filter(s => s.confidence >= threshold)
@@ -261,8 +284,9 @@ function toPlainText(input: string): { text: string; isHtml: boolean } {
     // Remove script/style blocks
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
     .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    // Replace <br> and <p> with newlines
-    .replace(/<(br|\/p|\/div)\s*\/?>/gi, '\n')
+    // Replace line breaks and block/row ends with newlines so content
+    // of different blocks or table rows never reads as one line
+    .replace(/<(?:br|\/p|\/div|\/li|\/tr|\/table)\s*\/?>/gi, '\n')
     // Strip all remaining tags
     .replace(/<\/?[^>]+>/g, ' ')
   // Decode HTML entities (basic set + numeric)
@@ -279,6 +303,18 @@ function normalizeWhitespace(s: string): string {
     .replace(/[ \u2000-\u200B]+/g, ' ')
     .replace(/\n{3,}/g, '\n\n') // limit newlines
     .trim()
+}
+
+/**
+ * Join codes rendered one digit per cell ("4 8 2 9 1 3") into a single
+ * token. Only a run of 4 to 8 single digits separated by exactly one
+ * space on the same line is joined; a run that touches further digits
+ * or letters is left alone so parts of longer numbers are never merged.
+ */
+const SPACED_DIGITS = /(?<![\p{L}\p{N}])(?<!\d )\d(?: \d){3,7}(?![\p{L}\p{N}])(?! \d)/gu
+
+function joinSpacedDigits(text: string): string {
+  return text.replace(SPACED_DIGITS, run => run.replace(/ /g, ''))
 }
 
 function decodeEntities(s: string): string {
@@ -474,6 +510,21 @@ function buildKeywordRegex(words: readonly (string | RegExp)[]): RegExp {
 const CODE_KEYWORDS_MATCHER = buildKeywordRegex(CODE_KEYWORDS)
 const CODE_WEAK_KEYWORDS_MATCHER = buildKeywordRegex(CODE_WEAK_KEYWORDS)
 
+/** True if `value` contains a strong OTP keyword that is not a metadata label. */
+function hasOtpKeyword(value: string): boolean {
+  if (!value) return false
+  const keywordText = normalizeKeywordText(value.normalize('NFC'))
+  const kw = CODE_KEYWORDS_MATCHER
+  kw.lastIndex = 0
+  let found = false
+  let m: RegExpExecArray | null
+  while (!found && (m = kw.exec(keywordText))) {
+    found = !isNonOtpKeywordMatch(keywordText, m)
+  }
+  kw.lastIndex = 0
+  return found
+}
+
 /** Collect windows around keywords for targeted scanning */
 function collectWindows(text: string, kw: RegExp, radius: number): { start: number; end: number; reason: string }[] {
   const ranges: { start: number; end: number; reason: string }[] = []
@@ -507,6 +558,8 @@ function findCandidatesInRanges(
   cfg: {
     allowAlnum: boolean;
     allowAlphaOnly: boolean;
+    /** Exact length at which an announced letter-only code is accepted. */
+    anchoredAlphaLength?: number;
     expectedLength?: number;
     allowedNumericLengths?: number[];
   }
@@ -524,18 +577,42 @@ function findCandidatesInRanges(
     .map(re => new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g'))
 
   const out: InternalCandidate[] = []
+  const dashGrouped: InternalCandidate[] = []
 
   for (const { start, end } of ranges) {
     const slice = text.slice(start, end)
+
+    if (cfg.allowAlnum) {
+      for (const m of slice.matchAll(DASH_GROUPED_ALNUM)) {
+        const raw = m[1]
+        if (!isDashGroupedCode(raw)) continue
+        const code = raw.replace('-', '')
+        const at = start + (m.index ?? 0)
+        dashGrouped.push({
+          code,
+          raw,
+          start: at,
+          end: at + raw.length,
+          length: code.length,
+          charset: 'alnum',
+        })
+      }
+    }
+
     for (const re of patterns) {
       re.lastIndex = 0
       let m: RegExpExecArray | null
       while ((m = re.exec(slice))) {
         const raw = m[1] ?? m[0]
-        const norm = normalizeCode(raw, {
-          allowAlnum: cfg.allowAlnum,
-          allowAlphaOnly: cfg.allowAlphaOnly,
-        })
+        const norm =
+          normalizeCode(raw, {
+            allowAlnum: cfg.allowAlnum,
+            allowAlphaOnly: cfg.allowAlphaOnly,
+          }) ??
+          (cfg.anchoredAlphaLength !== undefined &&
+          isAnchoredAlphaCode(text, start + m.index + m[0].indexOf(raw), raw, cfg.anchoredAlphaLength)
+            ? raw
+            : null)
         if (!norm) continue
         const charset: OtpCharset = /^[0-9]+$/.test(norm) ? 'digits' : 'alnum'
         const len = norm.length
@@ -568,7 +645,28 @@ function findCandidatesInRanges(
     }
   }
 
-  return out
+  if (dashGrouped.length === 0) return out
+
+  // The halves of a dash-grouped code are not codes on their own.
+  const insideDashGroup = (c: InternalCandidate) =>
+    dashGrouped.some(d => c.start >= d.start && c.end <= d.end)
+  return [...out.filter(c => !insideDashGroup(c)), ...dashGrouped]
+}
+
+/**
+ * Dash-grouped alphanumeric codes such as "K7P-2MX" or "AB12-CD34":
+ * two groups of 3 to 4 uppercase letters/digits, not part of a longer
+ * token (so "TXN20260505-1234" and "CVE-2024-1234" never match).
+ */
+const DASH_GROUPED_ALNUM = /(?<![A-Za-z0-9-])([A-Z0-9]{3,4}-[A-Z0-9]{3,4})(?![A-Za-z0-9-])/g
+
+/**
+ * A dash-grouped token is a code only when at least one group mixes
+ * letters and digits. Pure groups are how product names, standards and
+ * time zones are written ("AES-256", "ISO-8859", "UTC-0500", "365-DAY").
+ */
+function isDashGroupedCode(raw: string): boolean {
+  return raw.split('-').some(group => /\d/.test(group) && /[A-Z]/.test(group))
 }
 
 /**
@@ -610,11 +708,146 @@ function normalizeCode(
   return cleaned
 }
 
+/**
+ * Letter-only tokens need the explicit option. An alphanumeric charset
+ * expectation is not enough: page fields report "alnum" for ordinary
+ * numeric codes too, and it would turn every nearby 6-letter word
+ * ("PLEASE", "VERIFY") into a candidate that outranks the real code.
+ */
 function shouldAllowAlphaOnly(opts: OTPExtractOptions): boolean {
+  return opts.allowAlphaOnly === true
+}
+
+/** Shortest letter-only code accepted, same floor as the explicit option. */
+const ANCHORED_ALPHA_MIN_LENGTH = 6
+
+/**
+ * Length at which a letter-only code may be accepted without the
+ * explicit option: the page field is known to take letters and to have
+ * exactly this many characters.
+ */
+function anchoredAlphaLength(opts: OTPExtractOptions, allowAlnum: boolean): number | undefined {
+  if (!allowAlnum) return undefined
+  const charset = opts.expectedShape?.charset ?? opts.expectedCharset
+  const length = opts.expectedShape?.len ?? opts.expectedLength
+  if (charset !== 'alnum' || length === undefined) return undefined
+  return length >= ANCHORED_ALPHA_MIN_LENGTH ? length : undefined
+}
+
+/** Own copies of the keyword matchers, so their state is not shared. */
+const ANNOUNCING_KEYWORD_SCANS: ReadonlyArray<RegExp> = [CODE_KEYWORDS_MATCHER, CODE_WEAK_KEYWORDS_MATCHER].map(
+  re => new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g')
+)
+
+/**
+ * What may stand between a code keyword and the value it announces.
+ *
+ * The value must be introduced directly: by a colon, equals sign or
+ * spaced dash, or by a linking word ("is", "lautet", "est"), optionally
+ * with a colon.
+ * Up to three words may come before that, because the keyword is often
+ * only the head of the phrase: "code de vérification est :", "code to
+ * sign in:", "kod weryfikacyjny to:". The words are listed without
+ * accents, as the text is compared after accents have been removed.
+ *
+ * A call-to-action on the line after a code ("482913" then "VERIFY") has
+ * no such introduction and does not match.
+ */
+const ANNOUNCEMENT_GAP =
+  /^(?:[\s,]*[\p{L}\p{N}'’-]+){0,3}?\s*(?:[:=：]|\s[-–—]|(?<![\p{L}\p{N}])(?:is|ist|lautet|est|es|e|er|ar|jest|je)\s*[:=：]?)\s*$/iu
+
+/**
+ * How the text before a token announces it as a code:
+ * - 'adjacent': the keyword stands directly before it ("the code RJKWMW")
+ * - 'stated': a keyword introduces it ("code is", "code:", "code est :")
+ * - null: neither
+ */
+function codeAnnouncement(before: string): 'adjacent' | 'stated' | null {
+  // An opening quote or bracket belongs to the value, not to the wording.
+  const normalized = normalizeKeywordText(before.replace(/[(\["'“‘«「【]$/u, ''))
+  let keywordEnd = -1
+  for (const scan of ANNOUNCING_KEYWORD_SCANS) {
+    for (const m of normalized.matchAll(scan)) {
+      keywordEnd = Math.max(keywordEnd, (m.index ?? 0) + m[0].length)
+    }
+  }
+  if (keywordEnd < 0) return null
+  const gap = normalized.slice(keywordEnd)
+  if (/^\s*$/.test(gap)) return 'adjacent'
+  // The matcher may take one boundary character after the keyword.
+  return ANNOUNCEMENT_GAP.test(gap) || ANNOUNCEMENT_GAP.test(normalized.slice(keywordEnd - 1))
+    ? 'stated'
+    : null
+}
+
+/**
+ * The value closes its line, sentence or clause: punctuation or the end
+ * of the line follows, not another word. A space before the punctuation
+ * is allowed, as removing markup around a code leaves one ("RJKWMW .").
+ */
+const ENDS_STATEMENT = /^[ \t]*[)\]"'”’»」】]?(?:[.!,;](?:[ \t\n]|$)|[ \t]*(?:\n|$))/
+
+/**
+ * A letter-only token is a code only when the email presents it as one.
+ * It has to be written in capitals and be exactly as long as the field
+ * expects, and one of these must hold:
+ *
+ * - a code keyword introduces it and it closes the line or sentence
+ *   ("Your verification code is RJKWMW.", "Votre code est : RJKWMW",
+ *   a keyword line followed by the code on its own line), or
+ * - the keyword stands directly before it ("Use the code RJKWMW to
+ *   sign in"), or
+ * - "is your" or "as your" and the keyword follow it ("RJKWMW is your
+ *   Acme verification code", "Enter RJKWMW as your verification code").
+ *
+ * Capitalised prose does not follow these forms. "PLEASE enter the
+ * code" has no keyword before the word; "CODE IS LISTED BELOW" and
+ * "CODE: PLEASE DO NOT SHARE" read on after it; a button label such as
+ * "VERIFY" under the code has no introduction. A sentence written
+ * entirely in capitals is skipped as well, since a capitalised word
+ * proves nothing there.
+ */
+function isAnchoredAlphaCode(text: string, at: number, raw: string, length: number): boolean {
+  if (raw.length !== length || !/^[A-Z]+$/.test(raw)) return false
+  const end = at + raw.length
+
+  const lineStart = text.lastIndexOf('\n', at - 1) + 1
+  const nextBreak = text.indexOf('\n', end)
+  const line = text.slice(lineStart, nextBreak === -1 ? text.length : nextBreak)
+  const lead = line.slice(0, at - lineStart)
+  // A shouted sentence proves nothing about a capitalised word ("YOUR
+  // VERIFICATION CODE IS LISTED."). A label in capitals that ends in a
+  // colon is a different thing and common ("OTP: RJKWMW", "YOUR
+  // VERIFICATION CODE: RJKWMW").
+  const others = lead + line.slice(end - lineStart)
+  const otherWords = others.match(/\p{L}{2,}/gu) ?? []
+  const afterLabel = /[:=：]\s*[(\["'“‘«「【]?$/u.test(lead)
+  if (otherWords.length >= 3 && !/\p{Ll}/u.test(others) && !afterLabel) return false
+
+  const announcement = codeAnnouncement(text.slice(Math.max(0, at - 64), at))
+  if (announcement === 'adjacent') return true
+  // A value set in quotes or brackets is delimited by them.
+  const wrapped =
+    /[(\["'“‘«「【]$/u.test(text.slice(Math.max(0, at - 1), at)) &&
+    /^[)\]"'”’»」】]/u.test(text.slice(end, end + 1))
+  if (announcement === 'stated' && (wrapped || ENDS_STATEMENT.test(text.slice(end)))) return true
+
+  // Code first. Opening the line: "RJKWMW is your Acme verification
+  // code" (the wording may continue on the next line). After an
+  // instruction: "Enter RJKWMW as your verification code". A sentence
+  // such as "You selected MOBILE as your OTP delivery method" is neither.
+  const after = text.slice(end, end + 64)
+  const opensLine = !/\p{L}/u.test(lead)
+  const afterInstruction = /(?:^|[^\p{L}])(?:enter|use|type|input)\s+$/iu.test(lead)
+  const codeFirst = opensLine
+    ? /^\s+(?:is|ist|est|es)\s+(?:your|ihr|dein|votre|ton|tu|su)\s/i
+    : afterInstruction
+      ? /^\s+as\s+your\s/i
+      : null
   return (
-    opts.allowAlphaOnly === true ||
-    opts.expectedCharset === 'alnum' ||
-    opts.expectedShape?.charset === 'alnum'
+    codeFirst !== null &&
+    codeFirst.test(after) &&
+    ANNOUNCING_KEYWORD_SCANS.some(scan => normalizeKeywordText(after).search(new RegExp(scan.source, 'iu')) >= 0)
   )
 }
 
@@ -847,7 +1080,11 @@ function isPlausibleOtpCandidate(text: string, c: InternalCandidate): boolean {
   if (isCssToken(text, c)) return false
   if (isSmsAppHashToken(text, c)) return false
   if (isDateOrdinal(c.code)) return false
-  if (isCommercialCodeContext(around)) return false
+  // Only a code with digits can be told apart from a promotional word by
+  // its own sentence ("Your code is SUMMER. Save 20%..."), so letter-only
+  // candidates keep the plain veto.
+  const ownSentence = /\d/.test(c.code) ? candidateSentence(text, c).toLowerCase() : undefined
+  if (isCommercialCodeContext(around, ownSentence)) return false
   if (isSoftwareCodeContext(around)) return false
   if (isStandaloneYear(c.code) && !hasStrongOtpContext(around)) return false
   // Universal password-reset/management guard. Catches keyword-strong
@@ -911,22 +1148,88 @@ function isCssToken(text: string, c: InternalCandidate): boolean {
   )
 }
 
-function isCommercialCodeContext(around: string): boolean {
-  return (
-    /\b(?:coupon|promo(?:tional)?|discount|voucher|referral|affiliate|invite|deal|sale|register\s+now)\b/i.test(around) ||
-    /\b(?:gutschein|rabatt|rabattcode|aktion|angebot|sparen|schulungskatalog|firmenkonditionen)\b/i.test(around) ||
-    /\b(?:indirim|kupon|promosyon|kampanya|f[ıi]rsat|tasarruf|y[üu]zde)\b/i.test(around) ||
-    /\b(?:r[ée]duction|remise|code\s+promo(?:tionnel)?|promotion|soldes|[ée]conomis(?:e|ez|er))\b/i.test(around) ||
-    /\b(?:descuento|cup[oó]n|promoci[oó]n|oferta|ahorr(?:a|e|o)|c[oó]digo\s+promocional)\b/i.test(around) ||
-    /\b(?:sconto|buono|promozione|offerta|risparmi(?:a|o)|codice\s+promo)\b/i.test(around) ||
-    /\b(?:desconto|cup[oã]m|promo[cç][aã]o|oferta|economi(?:ze|zar)|c[oó]digo\s+promocional)\b/i.test(around) ||
-    /\b(?:korting|kortingscode|actiecode|aanbieding|coupon)\b/i.test(around) ||
-    /\b(?:rabat|rabatowy|kod\s+rabatowy|kupon|promocj[aei]|zni[zż]k[ai]|oszcz[eę]d[zź])\b/i.test(around) ||
-    /\buse\s+(?:the\s+)?code\b.{0,40}\b(?:save|off|discount|deal|sale|register)\b/i.test(around) ||
-    /\b(?:save|get)\s+\d{1,3}%\b/i.test(around) ||
-    /\d{1,3}%\s+(?:off|discount|rabatt)\b/i.test(around) ||
-    /\blifetime\s+(?:license|deal|access)\b/i.test(around)
-  )
+/**
+ * Coupon / discount context around a candidate.
+ *
+ * Only wording that is commercial on its own counts: coupon and
+ * discount nouns (including compounds such as "Gutscheincode" or
+ * "Rabattaktion"), and savings phrases that carry a percentage.
+ * Everyday words that also occur in verification mail ("Aktion",
+ * "oferta", "buono", "deal", "sale", "invite", "sparen") are matched
+ * only as part of such a compound or next to a percentage.
+ *
+ * Boundaries are Unicode-aware lookarounds; native `\b` treats accented
+ * letters as non-word characters and misses "économisez" or "cupón".
+ */
+const WORD_START = '(?<![\\p{L}\\p{N}])'
+const WORD_END = '(?![\\p{L}\\p{N}])'
+const PERCENTAGE = '(?:\\d{1,3}\\s?%|%\\s?\\d{1,3})'
+const SAVINGS_VERB =
+  '(?:sav(?:e|ings?)|spar(?:en|e|t|st)|ahorr\\p{L}*|[ée]conomis\\p{L}*|risparmi\\p{L}*|economiz\\p{L}*|bespaar\\p{L}*|oszcz[eę]d\\p{L}*)'
+
+const COMMERCIAL_NOUNS: ReadonlyArray<string> = [
+  // English
+  'coupons?', 'promo(?:tional)?', 'discounts?', 'vouchers?', 'referral', 'affiliate',
+  'register\\s+now', '(?:invite|invitation|sale|deal|offer)[\\s-]?code',
+  // German
+  'gutschein\\p{L}*', '(?:aktions|angebots)code', 'schulungskatalog', 'firmenkonditionen',
+  // German, Polish, Scandinavian: Rabatt, Rabattcode, Rabattaktion, rabat, rabatowy
+  'rabat\\p{L}*',
+  // Turkish
+  'indirim\\p{L}*', 'kupon\\p{L}*', 'promosyon\\p{L}*', 'kampanya\\p{L}*', 'f[ıi]rsat',
+  'tasarruf', 'y[üu]zde',
+  // French
+  'r[ée]duction', 'remise', 'code\\s+promo(?:tionnel)?', 'promotion', 'soldes',
+  // Spanish, Portuguese
+  'descuento', 'desconto', 'cup[oó]n(?:es)?', 'cup[oã]m', 'promoci[oó]n', 'promo[cç][aã]o',
+  'c[oó]digo\\s+promocional',
+  // Italian
+  'scont[oi]', 'promozione', 'codice\\s+promo',
+  // Dutch
+  'korting\\p{L}*', 'actiecode', 'aanbieding',
+  // Polish
+  'promocj\\p{L}*', 'zni[zż]k\\p{L}*',
+]
+
+const COMMERCIAL_CONTEXT_PATTERNS: ReadonlyArray<RegExp> = [
+  new RegExp(`${WORD_START}(?:${COMMERCIAL_NOUNS.join('|')})${WORD_END}`, 'iu'),
+  new RegExp(`${WORD_START}${SAVINGS_VERB}${WORD_END}[^\\n]{0,30}?${PERCENTAGE}`, 'iu'),
+  new RegExp(`${PERCENTAGE}[^\\n]{0,30}?${WORD_START}${SAVINGS_VERB}${WORD_END}`, 'iu'),
+  /\buse\s+(?:the\s+)?code\b.{0,40}\b(?:save|off|discount|deal|sale|register)\b/i,
+  /\b(?:save|get)\s+\d{1,3}%\b/i,
+  /\d{1,3}%\s+(?:off|discount|rabatt)\b/i,
+  /\blifetime\s+(?:license|deal|access)\b/i,
+]
+
+function isCommercialCodeContext(around: string, sentence?: string): boolean {
+  if (!COMMERCIAL_CONTEXT_PATTERNS.some(p => p.test(around))) return false
+  // A sentence that names the code for what it is ("Your verification
+  // code is 482913.") keeps it when the commercial wording sits in a
+  // neighbouring sentence, such as a promotional line in the footer. A
+  // bare "Your code is 482913" next to an offer could be the coupon.
+  if (
+    sentence !== undefined &&
+    hasExplicitOtpWording(sentence) &&
+    !COMMERCIAL_CONTEXT_PATTERNS.some(p => p.test(sentence))
+  ) {
+    return false
+  }
+  return true
+}
+
+/** The sentence or line that contains the candidate. */
+function candidateSentence(text: string, c: InternalCandidate): string {
+  const before = text.slice(Math.max(0, c.start - 160), c.start)
+  const after = text.slice(c.end, Math.min(text.length, c.end + 160))
+  const head = before.split(/[.!?]\s|\n/).pop() ?? ''
+  const tail = after.split(/[.!?](?:\s|$)|\n/)[0] ?? ''
+  return head + text.slice(c.start, c.end) + tail
+}
+
+/** True when no sentence or line break lies between the two candidates. */
+function inSameSentence(text: string, a: InternalCandidate, b: InternalCandidate): boolean {
+  const [first, second] = a.start <= b.start ? [a, b] : [b, a]
+  return !/[.!?]\s|\n/.test(text.slice(first.end, second.start))
 }
 
 function isSoftwareCodeContext(around: string): boolean {
@@ -943,8 +1246,13 @@ function isStandaloneYear(code: string): boolean {
   return /^(?:19|20)\d{2}$/.test(code)
 }
 
+/** Wording that only a verification message uses: "verification code", "login code". */
+function hasExplicitOtpWording(around: string): boolean {
+  return /\b(?:single-use|one[-\s]?time|verification|security|login|sign[-\s]?in|auth(?:entication)?|passcode|otp)\s+code\b/i.test(around)
+}
+
 function hasStrongOtpContext(around: string): boolean {
-  return /\b(?:single-use|one[-\s]?time|verification|security|login|sign[-\s]?in|auth(?:entication)?|passcode|otp)\s+code\b/i.test(around) ||
+  return hasExplicitOtpWording(around) ||
     /\b(?:your|enter|use)\s+(?:verification\s+|security\s+|login\s+|sign[-\s]?in\s+|auth(?:entication)?\s+)?code\s+(?:is|below|to)\b/i.test(around)
 }
 
@@ -1059,6 +1367,13 @@ function distancePointToRange(p: number, a: number, b: number): number {
   return 0
 }
 
+/**
+ * Keyword distance (characters) at or below which the footer penalty is
+ * skipped: the code is adjacent to its keyword, so trailing help text is
+ * a courtesy line rather than a footer the code belongs to.
+ */
+const FOOTER_PENALTY_MIN_KEYWORD_DISTANCE = 40
+
 /** Penalize codes inside obvious footers/signatures/unsubscribe blocks */
 function footerPenalty(text: string, c: InternalCandidate): { applies: boolean } {
   // Only scan text AFTER the code. Real footers sit below the content;
@@ -1071,13 +1386,55 @@ function footerPenalty(text: string, c: InternalCandidate): { applies: boolean }
   return { applies: footerHints.test(after) }
 }
 
-/** Heuristic filter: looks like a phone number? */
-function isNotPhoneLike(c: OTPCandidate): boolean {
-  if (c.length >= 9 && c.charset === 'digits') return false // long pure number → likely not OTP
-  // Penalize grouped patterns that resemble phone formatting in snippet
-  const snip = (c.context?.snippet || '').toLowerCase()
-  if (/\b(call|phone|tel|fax)\b/.test(snip)) return false
-  return true
+/**
+ * Heuristic filter: is the candidate part of a phone number?
+ *
+ * The candidate itself has to be phone digits. A message that merely
+ * mentions a phone or a call ("verify your phone number: 123456",
+ * "we will never call you") keeps its code. Rejected are:
+ *   - digits that directly follow a tel/phone/fax/call label
+ *     ("Tel: +90 555 123 4567", "Call us at 0850 222 3344")
+ *   - one group of a grouped number with 9 or more digits
+ */
+function isNotPhoneLike(c: OTPCandidate, text: string): boolean {
+  if (c.charset !== 'digits') return true
+  if (c.length >= 9) return false // long pure number → likely not OTP
+
+  const start = c.context?.start
+  const end = c.context?.end
+  if (start === undefined || end === undefined) return true
+
+  if (PHONE_LABEL_BEFORE.test(text.slice(Math.max(0, start - 40), start))) return false
+  return !isGroupOfPhoneNumber(text, start, end)
+}
+
+/** A phone label, then nothing but phone-number characters up to the candidate. */
+const PHONE_LABEL_BEFORE =
+  /(?<![\p{L}\p{N}])(?:tel(?:e(?:ph|f)one?)?|phone|fax|call(?:\s+us)?(?:\s+(?:at|on))?)\s*[.:]{0,2}\s*\+?[\d ().\/-]*$/iu
+
+/** Digit groups joined by single separators: "0850 222 3344", "+90 (555) 123-4567". */
+const GROUPED_NUMBER = /\+?\(?\d+\)?(?:[ .\/-]\(?\d+\)?)+/g
+
+/**
+ * True if the candidate is one group of a grouped number with 9 or
+ * more digits. The leading group counts only when it looks like a
+ * dialling prefix ("+90", "(555)", "0850"): a code followed by a date,
+ * an amount or a phone number is still the first group of such a run.
+ */
+function isGroupOfPhoneNumber(text: string, start: number, end: number): boolean {
+  const from = Math.max(0, start - 24)
+  const segment = text.slice(from, Math.min(text.length, end + 24))
+
+  for (const m of segment.matchAll(GROUPED_NUMBER)) {
+    const runStart = from + (m.index ?? 0)
+    if (start < runStart || end > runStart + m[0].length) continue
+    if (m[0].replace(/\D/g, '').length < 9) return false
+
+    const leadingDigit = runStart + m[0].search(/\d/)
+    if (start > leadingDigit) return true
+    return /^(?:\+|\(|0\d{0,4}(?!\d))/.test(m[0])
+  }
+  return false
 }
 
 /**
@@ -1110,7 +1467,9 @@ function isNotTransactionReference(
   c: OTPCandidate,
   text: string
 ): boolean {
-  if (c.charset !== 'digits') return true
+  // Dash-grouped alphanumerics ("AB12-3456") are shaped like order
+  // references, so they go through the same label check as digits.
+  if (c.charset !== 'digits' && !(c.raw ?? '').includes('-')) return true
   const start = c.context?.start
   if (start === undefined) return true
 

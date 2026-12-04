@@ -27,6 +27,15 @@ describe('Detection Pipeline Regression Tests', () => {
     global.document = document as any
     global.window = window as any
     global.performance = window.performance as any
+
+    // happy-dom has no layout engine and reports a 0x0 box for every
+    // element, which the mutation path treats as a hidden field. Give
+    // elements a normal size so dynamic detection can be exercised.
+    ;(window as any).HTMLElement.prototype.getBoundingClientRect = () => ({
+      width: 120, height: 32, top: 0, left: 0, right: 120, bottom: 32, x: 0, y: 0,
+      toJSON: () => ({}),
+    })
+
     detector = new FieldDetector()
   })
 

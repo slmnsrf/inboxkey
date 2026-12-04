@@ -182,12 +182,14 @@ export const SETUP_PAGE_PATTERNS = [
   /(设置|設置|配置|启用|啟用|添加).{0,50}(身份验证|身份驗證|认证器|認證器|2fa|双因素|雙因素)/i,
   /(身份验证|身份驗證|认证器|認證器|2fa|双因素|雙因素).{0,50}(设置|設置|配置)/i,
 
-  // Japanese - no word boundaries for CJK
-  /(設定|セットアップ|有効|追加).{0,50}(認証|オーセンティケーター|2fa|二要素|二段階)/i,
+  // Japanese - no word boundaries for CJK. 追加 ("additional") is not a
+  // setup verb: 追加認証 is step-up authentication on a sign-in page.
+  /(設定|セットアップ|有効).{0,50}(認証|オーセンティケーター|2fa|二要素|二段階)/i,
   /(認証|オーセンティケーター|2fa|二要素|二段階).{0,50}(設定|セットアップ)/i,
 
-  // Korean - no word boundaries for Hangul
-  /(설정|구성|활성화|추가).{0,50}(인증|인증자|2fa|이중|두.?요소)/i,
+  // Korean - no word boundaries for Hangul. 추가 ("additional") is left
+  // out for the same reason: 추가 인증 is step-up authentication.
+  /(설정|구성|활성화).{0,50}(인증|인증자|2fa|이중|두.?요소)/i,
   /(인증|인증자|2fa|이중|두.?요소).{0,50}(설정|구성)/i,
 
   // Indonesian
@@ -202,20 +204,26 @@ export const SETUP_PAGE_PATTERNS = [
  * Priority: Checked AFTER setup page patterns, BEFORE password/login negatives
  * Language support: 21 languages (EN, ZH, ES, PT, JA, RU, DE, FR, AR, TR, KO, IT, NL, PL, HI, SV, FI, DA, NO, CS, UK)
  * Coverage: 99.4% of Chrome users
- * Performance: <0.05ms (simple string matching, no normalization, early-exit)
+ * Performance: <0.05ms (two precompiled patterns plus substring checks)
+ *
+ * Entries are matched at a word start (see matchesCommercialContext), so
+ * every entry must be unambiguous as a word or word prefix. Words that
+ * are also everyday vocabulary were removed or qualified: "order" (in
+ * order to), "bon" (Bonjour), "vale" (Spanish "ok"), "caja" / "caixa"
+ * (box, "caixa de entrada" is the inbox), "aktion" (German "action").
  *
  * @see NEGATIVE_KEYWORDS for implementation pattern reference
  */
 export const COMMERCIAL_KEYWORDS = {
   ecommerce: {
-    en: ['discount', 'promo', 'promotional', 'coupon', 'voucher', 'checkout', 'cart', 'shopping', 'purchase', 'order'],
+    en: ['discount', 'promo', 'promotional', 'coupon', 'voucher', 'checkout', 'cart', 'shopping', 'purchase', 'order number', 'order summary', 'order total', 'your order', 'place order'],
     zh: ['折扣', '优惠', '促销', '优惠券', '代金券', '结账', '购物车', '购物', '购买', '订单'],
-    es: ['descuento', 'promo', 'promocional', 'cupón', 'vale', 'caja', 'carrito', 'compras', 'compra', 'pedido'],
-    pt: ['desconto', 'promo', 'promocional', 'cupom', 'vale', 'caixa', 'carrinho', 'compras', 'compra', 'pedido'],
+    es: ['descuento', 'promo', 'promocional', 'cupón', 'carrito', 'compras', 'compra', 'pedido'],
+    pt: ['desconto', 'promo', 'promocional', 'cupom', 'carrinho', 'compras', 'compra', 'pedido'],
     ja: ['割引', 'プロモ', 'プロモーション', 'クーポン', 'バウチャー', 'チェックアウト', 'カート', 'ショッピング', '購入', '注文'],
     ru: ['скидка', 'промо', 'промоакция', 'купон', 'ваучер', 'оформление', 'корзина', 'покупки', 'покупка', 'заказ'],
-    de: ['rabatt', 'promo', 'aktion', 'gutschein', 'voucher', 'kasse', 'warenkorb', 'einkaufen', 'kauf', 'bestellung'],
-    fr: ['remise', 'promo', 'promotionnel', 'coupon', 'bon', 'caisse', 'panier', 'achats', 'achat', 'commande'],
+    de: ['rabatt', 'promo', 'gutschein', 'voucher', 'kasse', 'warenkorb', 'einkaufen', 'kauf', 'bestellung'],
+    fr: ['remise', 'promo', 'promotionnel', 'coupon', 'bon de réduction', 'caisse', 'panier', 'achats', 'achat', 'commande'],
     ar: ['خصم', 'عرض', 'ترويجي', 'قسيمة', 'قسيمة شراء', 'الدفع', 'سلة', 'تسوق', 'شراء', 'طلب'],
     tr: ['indirim', 'promosyon', 'kampanya', 'kupon', 'hediye çeki', 'ödeme', 'sepet', 'alışveriş', 'satın alma', 'sipariş'],
     ko: ['할인', '프로모', '프로모션', '쿠폰', '바우처', '체크아웃', '장바구니', '쇼핑', '구매', '주문'],
@@ -358,9 +366,64 @@ export const ALLOW_PATTERNS = [
   /\b(kirjoita|syötä)\s+(koodi|vahvistus)\b/i,  // kirjoita koodi, syötä vahvistus
 ] as const
 
+/** Scripts written with spaces between words, where a word start can be tested. */
+const SPACED_SCRIPT_START = /^[\p{Script=Latin}\p{Script=Cyrillic}]/u
+
+/**
+ * Keywords of four letters or fewer ("api", "cart", "kauf") must match
+ * as a whole word. Longer ones match as a word prefix so inflected and
+ * compound forms still count: "coupons", "Gutscheincode", "kuponu".
+ */
+const WHOLE_WORD_MAX_LENGTH = 4
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/**
+ * Commercial keywords compiled for matching against lowercased text:
+ * - wholeWord: short Latin/Cyrillic keywords, letter/digit boundary on both sides
+ * - wordPrefix: longer Latin/Cyrillic keywords, boundary on the left only
+ * - substrings: scripts without word spacing or with attached particles
+ *   (CJK, Hangul, Arabic, Devanagari), matched anywhere as before
+ */
+const COMMERCIAL_MATCHERS = (() => {
+  const wholeWord = new Set<string>()
+  const wordPrefix = new Set<string>()
+  const substrings = new Set<string>()
+
+  for (const category of Object.values(COMMERCIAL_KEYWORDS)) {
+    for (const keywords of Object.values(category)) {
+      for (const keyword of keywords as readonly string[]) {
+        const lower = keyword.toLowerCase()
+        if (!SPACED_SCRIPT_START.test(lower)) {
+          substrings.add(lower)
+        } else if (lower.length <= WHOLE_WORD_MAX_LENGTH) {
+          wholeWord.add(lower)
+        } else {
+          wordPrefix.add(lower)
+        }
+      }
+    }
+  }
+
+  const alternation = (keywords: Set<string>) => Array.from(keywords).map(escapeRegExp).join('|')
+  const WORD_START = '(?<![\\p{L}\\p{N}])'
+  const WORD_END = '(?![\\p{L}\\p{N}])'
+
+  return {
+    wholeWord: new RegExp(`${WORD_START}(?:${alternation(wholeWord)})${WORD_END}`, 'u'),
+    wordPrefix: new RegExp(`${WORD_START}(?:${alternation(wordPrefix)})`, 'u'),
+    substrings: Array.from(substrings),
+  }
+})()
+
 /**
  * Check if text matches commercial context keywords in any supported language
  * Used to detect non-OTP commercial fields (e-commerce, API, referral)
+ *
+ * Matching respects Unicode word boundaries: a plain substring test
+ * found "bon" in "Bonjour" and "api" in "Capital".
  *
  * @param text Combined text from label, placeholder, nearby text
  * @returns true if commercial context detected, false otherwise
@@ -371,16 +434,11 @@ function matchesCommercialContext(text: string): boolean {
 
   const lowerText = text.toLowerCase()
 
-  // Check all categories and all languages
-  for (const category of Object.values(COMMERCIAL_KEYWORDS)) {
-    for (const keywords of Object.values(category)) {
-      if (keywords.some((keyword: string) => lowerText.includes(keyword.toLowerCase()))) {
-        return true
-      }
-    }
-  }
-
-  return false
+  return (
+    COMMERCIAL_MATCHERS.wordPrefix.test(lowerText) ||
+    COMMERCIAL_MATCHERS.wholeWord.test(lowerText) ||
+    COMMERCIAL_MATCHERS.substrings.some(keyword => lowerText.includes(keyword))
+  )
 }
 
 const CAPTCHA_CONTEXT_PATTERNS = [

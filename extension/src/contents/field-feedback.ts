@@ -167,6 +167,20 @@ function isDarkBackground(field: HTMLInputElement): boolean {
   return (0.299 * r + 0.587 * g + 0.114 * b) < 128
 }
 
+// ─── Focus lookup ────────────────────────────────────────────────────────────
+
+/**
+ * True when keyboard focus is on one of `inputs`. The active element is
+ * read from each input's own root, so inputs inside a shadow root are
+ * matched too (document.activeElement only reports the shadow host).
+ */
+function hasFocusWithin(inputs: HTMLInputElement[]): boolean {
+  return inputs.some(input => {
+    const root = input.getRootNode() as Partial<DocumentOrShadowRoot>
+    return root.activeElement === input
+  })
+}
+
 // ─── OverlayManager (singleton) ──────────────────────────────────────────────
 
 class OverlayManager {
@@ -227,6 +241,11 @@ interface FieldOverlayOptions {
   forceStatusText?: boolean
   staggerDelay?: number
   onClose?: () => void | Promise<void>
+  /**
+   * Inputs whose keyboard focus allows Escape to trigger onClose.
+   * Defaults to the overlay's own input; a split group passes all cells.
+   */
+  dismissTargets?: HTMLInputElement[]
   onDestroy?: () => void
   /**
    * Optional element to use for OVERLAY GEOMETRY only — rect, clipping
@@ -338,11 +357,15 @@ class FieldOverlay {
       if (!this.destroyed) this.host.removeAttribute('data-focused')
     }, { signal })
 
-    // Escape key dismissal (document-level)
+    // Escape key dismissal. The listener sits on the document so it also
+    // catches keys from inputs inside a shadow root, but it only acts
+    // while focus is on the watched field (or one of its split cells).
+    // Escape pressed anywhere else on the page belongs to the page.
     if (options.onClose) {
       const onClose = options.onClose
+      const dismissTargets = options.dismissTargets ?? [target]
       document.addEventListener('keydown', (e: KeyboardEvent) => {
-        if (e.key === 'Escape' && !this.destroyed) {
+        if (e.key === 'Escape' && !this.destroyed && hasFocusWithin(dismissTargets)) {
           onClose()
         }
       }, { signal })
@@ -596,6 +619,12 @@ class FieldOverlay {
     // Abort all event listeners (focus, blur, escape)
     this.abortController.abort()
 
+    // A chip that goes away without a result must not leave "checking for
+    // a code" as the last status a screen reader was given.
+    if (this.currentState === 'listening' && srStatusEl?.textContent === ARIA_TEXT.listening) {
+      srStatusEl.textContent = ''
+    }
+
     // Disconnect IntersectionObserver
     if (this.intersectionObserver) {
       this.intersectionObserver.disconnect()
@@ -762,13 +791,14 @@ function buildSplitHandle(
       forceStatusText: i === inputs.length - 1,
       // Stagger animation 150ms per box
       staggerDelay: i * 150,
-      // Only wire Escape on the first overlay
+      // Only wire Escape on the first overlay; it answers for every cell
       onClose: i === 0 && options.onClose
         ? async () => {
             await options.onClose?.()
             handle.hide()
           }
         : undefined,
+      dismissTargets: i === 0 ? inputs : undefined,
       onDestroy: () => {
         activeHandles.delete(inputs[i])
       },

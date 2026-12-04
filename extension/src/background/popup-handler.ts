@@ -27,11 +27,16 @@ import { getMessagesTabManager } from '@/lib/providers/google-messages/tab-manag
 export class PopupMessageHandler {
   private readonly rateLimiter = new SyncRateLimiter()
   private readonly autoPollRateLimiter = new AutoPollRateLimiter()
-  private readonly seenStore = new SeenMessageStore()
 
+  /**
+   * @param seenStore The persisted seen store. The background worker
+   *   passes the instance it also gives to the session controller, so
+   *   that neither overwrites the other's entries.
+   */
   constructor(
     private readonly cacheManager: PopupCacheManager,
-    private readonly errorManager: ErrorStateManager
+    private readonly errorManager: ErrorStateManager,
+    private readonly seenStore: SeenMessageStore = new SeenMessageStore()
   ) {}
 
   /**

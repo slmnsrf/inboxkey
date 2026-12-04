@@ -75,3 +75,18 @@ export const SHARED_HOST_BLOCKLIST = new Set<string>([
   'web.app',
   'azurestaticapps.net',
 ])
+
+/**
+ * Hosts that serve pages written by their users while sharing a
+ * registrable domain with the owner's own sign-in pages and mail. A
+ * form on docs.google.com is not Google's page, yet its registrable
+ * domain is google.com, the domain Google account codes are sent from.
+ * These hosts never qualify for the sender match.
+ */
+export const USER_CONTENT_HOSTS = new Set<string>([
+  'docs.google.com',
+  'sites.google.com',
+  'script.google.com',
+  'forms.office.com',
+  'customervoice.microsoft.com',
+])

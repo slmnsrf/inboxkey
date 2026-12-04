@@ -89,8 +89,35 @@ vi.mock("../../src/lib/detection/sms-feature-cache", () => ({
   initSmsFeatureCache: vi.fn(() => Promise.resolve(false)),
 }))
 
+import { readFileSync } from "fs"
+import { join } from "path"
 import { WatchSession } from "../../src/contents/watch-session"
 import type { DetectionResult } from "../../src/lib/types"
+
+interface LocaleMessage {
+  message: string
+  placeholders?: Record<string, { content: string }>
+}
+
+// Toast texts are asserted against the shipped English locale, so the
+// tests fail if a message loses its code placeholder.
+const enMessages: Record<string, LocaleMessage> = JSON.parse(
+  readFileSync(join(__dirname, "../../_locales/en/messages.json"), "utf-8")
+)
+
+/** Resolve a message the way chrome.i18n.getMessage does. */
+function getEnglishMessage(key: string, substitutions?: string | string[]): string {
+  const entry = enMessages[key]
+  if (!entry) return ""
+
+  const values = substitutions === undefined ? [] : [substitutions].flat()
+  let message = entry.message
+  for (const [name, placeholder] of Object.entries(entry.placeholders ?? {})) {
+    const index = Number(placeholder.content.replace("$", "")) - 1
+    message = message.split(`$${name.toUpperCase()}$`).join(values[index] ?? "")
+  }
+  return message
+}
 
 interface MockPort {
   name: string
@@ -141,6 +168,9 @@ describe("Autofill Fallback", () => {
 
     // Mock chrome.runtime.sendMessage for badge updates
     ;(chrome.runtime.sendMessage as unknown as ReturnType<typeof vi.fn>).mockResolvedValue(undefined)
+
+    // Serve toast strings from the real English locale
+    ;(chrome.i18n.getMessage as unknown as ReturnType<typeof vi.fn>).mockImplementation(getEnglishMessage)
 
     messageListeners.length = 0
     disconnectListeners.length = 0
@@ -231,7 +261,8 @@ describe("Autofill Fallback", () => {
       )
       expect(onAutofill).toHaveBeenCalledWith(
         expect.objectContaining({ code: "123456" }),
-        field
+        field,
+        expect.any(Function)
       )
 
       // Clipboard should NOT be called when autofill succeeds
@@ -350,9 +381,14 @@ describe("Autofill Fallback", () => {
       // Should still show notification even if clipboard fails
       const notification = documentRef.querySelector(".inboxkey-notification")
       expect(notification).toBeTruthy()
-      // When clipboard fails, title is "Code: 123456", message is "Please copy this code manually"
-      expect(notification?.textContent).toContain("123456")
-      expect(notification?.textContent).toContain("copy this code manually")
+      // When clipboard fails, the localized title carries the code and the
+      // message explains that it has to be entered by hand.
+      expect(notification?.querySelector(".inboxkey-notification-title")?.textContent).toBe(
+        "Verification code: 123456"
+      )
+      expect(notification?.querySelector(".inboxkey-notification-message")?.textContent).toBe(
+        "The code could not be copied to the clipboard. It can be entered by hand."
+      )
     })
 
     it("should use info notification type when clipboard fails", async () => {
@@ -684,7 +720,7 @@ describe("Autofill Fallback", () => {
       vi.useRealTimers()
     })
 
-    it("should auto-dismiss info notification after 7 seconds when clipboard fails", async () => {
+    it("should keep the manual-entry notification for 20 seconds when clipboard fails", async () => {
       vi.useFakeTimers()
 
       const field = documentRef.createElement("input")
@@ -717,8 +753,13 @@ describe("Autofill Fallback", () => {
 
       expect(documentRef.querySelector(".inboxkey-notification")).toBeTruthy()
 
-      // Fast-forward 7 seconds + animation time
-      await vi.advanceTimersByTimeAsync(7300)
+      // The code has to be typed in by hand, so the toast stays well
+      // past the length of an ordinary one.
+      await vi.advanceTimersByTimeAsync(12300)
+      expect(documentRef.querySelector(".inboxkey-notification")).toBeTruthy()
+
+      // Fast-forward to 20 seconds + animation time
+      await vi.advanceTimersByTimeAsync(8000)
 
       expect(documentRef.querySelector(".inboxkey-notification")).toBeFalsy()
 

@@ -41,6 +41,7 @@ import {
 import { countBadgeEligible } from "@/lib/popup/popup-filters"
 import { addBlacklistedDomain, removeBlacklistedDomain } from "@/lib/utils/blacklist"
 import { getMessagesTabManager } from "@/lib/providers/google-messages/tab-manager"
+import { SeenMessageStore } from "@/lib/services/seen-message-store"
 
 interface StartSessionMessage {
   type: "START_SESSION"
@@ -71,22 +72,37 @@ interface PingMessage {
 
 type WatchPortMessage = StartSessionMessage | StopSessionMessage | PingMessage
 
+/**
+ * State of one watch-session port. A tab can have several ports at once
+ * (a field replaced by another one, or frames of the same page), so the
+ * session, its keep-alive timer and its completion message all belong to
+ * the port that started the session, never to the tab.
+ */
 interface WatchPortContext {
   tabId: number
-  port?: chrome.runtime.Port
+  port: chrome.runtime.Port
+  /** The session this port started, while it is running. */
   sessionId?: string
   keepAliveTimer?: NodeJS.Timeout
+  /** Set once the port's onDisconnect fired. */
+  disconnected?: boolean
 }
 
-const tabContexts = new Map<number, WatchPortContext>()
+/** Running sessions, keyed by session ID, mapped to the port that started them. */
 const sessionContexts = new Map<string, WatchPortContext>()
+
+// One seen store for the whole worker. The session controller and the
+// popup handler both persist through it; separate instances would
+// overwrite each other's entries.
+const seenMessageStore = new SeenMessageStore()
 
 // Create popup cache manager and handler
 const popupCacheManager = new PopupCacheManager()
 const errorStateManager = new ErrorStateManager()
 const popupMessageHandler = new PopupMessageHandler(
   popupCacheManager,
-  errorStateManager
+  errorStateManager,
+  seenMessageStore
 )
 
 // One-time migration: remove legacy OAuth-Gmail and OAuth-Outlook mailboxes
@@ -185,7 +201,8 @@ const sessionController = new SessionController(
       deliverSessionCompletion(session, result)
     },
   },
-  popupCacheManager // Pass cache manager for updates
+  popupCacheManager, // Pass cache manager for updates
+  seenMessageStore
 )
 
 sessionController
@@ -348,8 +365,7 @@ chrome.runtime.onConnect.addListener((port) => {
     return
   }
 
-  const context = getOrCreateContext(tabId)
-  attachPort(context, port)
+  attachPort({ tabId, port })
 })
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -632,38 +648,31 @@ function handleBadgeUpdate(msg: { state: string }): void {
 }
 
 /**
- * Attach a runtime port to an existing context.
+ * Wire up a newly connected watch-session port.
  */
-function attachPort(context: WatchPortContext, port: chrome.runtime.Port): void {
-  context.port = port
+function attachPort(context: WatchPortContext): void {
+  const { port } = context
 
   port.onDisconnect.addListener(() => {
     console.log(
       `[InboxKey] Port disconnected for tab ${context.tabId}, session ${context.sessionId}`
     )
-    if (context.keepAliveTimer) {
-      clearInterval(context.keepAliveTimer)
-      context.keepAliveTimer = undefined
-    }
+    context.disconnected = true
+    stopKeepAlivePing(context)
 
-    // GUARDRAIL 4: Cancel session on disconnect
-    // Only cancel if this port is still the active port for the context.
-    // If context.port !== port, a newer port has already replaced this one
-    // (e.g., user switched fields), and context.sessionId points to the
-    // new session. Canceling here would kill the wrong session.
-    if (context.port === port && context.sessionId) {
-      context.port = undefined
-      const sessionId = context.sessionId
-      sessionController.cancelSession(sessionId).catch((error) => {
+    // GUARDRAIL 4: Cancel session on disconnect.
+    // context.sessionId is the session this port started, so a port that
+    // was replaced by a newer one (user switched fields) can only ever
+    // cancel its own session, never the replacement's.
+    if (context.sessionId) {
+      sessionController.cancelSession(context.sessionId).catch((error) => {
         console.warn("[InboxKey] Failed to cancel session on disconnect:", error)
       })
-    } else if (context.port === port) {
-      context.port = undefined
     }
   })
 
   port.onMessage.addListener((message: WatchPortMessage) => {
-    handleWatchPortMessage(context, port, message).catch((error) => {
+    handleWatchPortMessage(context, message).catch((error) => {
       console.warn("[InboxKey] Failed handling watch-port message:", error)
     })
   })
@@ -674,19 +683,27 @@ function attachPort(context: WatchPortContext, port: chrome.runtime.Port): void 
  */
 async function handleWatchPortMessage(
   context: WatchPortContext,
-  port: chrome.runtime.Port,
   message: WatchPortMessage
 ): Promise<void> {
+  const { port } = context
+
   if (message.type === "PING") {
     port.postMessage({ type: "PONG", timestamp: Date.now() })
     return
   }
 
   if (message.type === "STOP_SESSION") {
+    // Only the session this port started. When that session was already
+    // replaced or completed, sessionId is unset and there is nothing to
+    // stop; in particular the replacement keeps running.
     if (context.sessionId) {
-      await sessionController.cancelSession(context.sessionId)
-      sessionContexts.delete(context.sessionId)
-      context.sessionId = undefined
+      const sessionId = context.sessionId
+      await sessionController.cancelSession(sessionId)
+      // Normally already done when the cancellation was delivered.
+      sessionContexts.delete(sessionId)
+      if (context.sessionId === sessionId) {
+        context.sessionId = undefined
+      }
     }
     return
   }
@@ -702,9 +719,18 @@ async function handleWatchPortMessage(
       channelEvidence: message.channelEvidence,
     })
 
-    // Replace existing session mapping if necessary
+    // Starting a session cancels the tab's previous one. If that was this
+    // port's own session its mapping was removed on completion; drop a
+    // leftover mapping defensively.
     if (context.sessionId) {
       sessionContexts.delete(context.sessionId)
+    }
+
+    // The port went away while the session was being started. Nobody is
+    // left to receive its result, so do not leave it polling.
+    if (context.disconnected) {
+      await sessionController.cancelSession(session.id)
+      return
     }
 
     context.sessionId = session.id
@@ -716,28 +742,31 @@ async function handleWatchPortMessage(
       effectiveTimeoutSeconds: session.effectiveTimeout,
     })
 
-    ensureKeepAlivePing(context, port)
+    ensureKeepAlivePing(context)
   }
 }
 
 /**
  * Ensure we send periodic keepalive pings back to the port (mirrors content pings).
+ * The timer belongs to this port's context and is cleared only through it.
  */
-function ensureKeepAlivePing(
-  context: WatchPortContext,
-  port: chrome.runtime.Port
-): void {
-  if (context.keepAliveTimer) {
-    clearInterval(context.keepAliveTimer)
-  }
+function ensureKeepAlivePing(context: WatchPortContext): void {
+  stopKeepAlivePing(context)
 
   context.keepAliveTimer = setInterval(() => {
     try {
-      port.postMessage({ type: "SERVER_KEEPALIVE", timestamp: Date.now() })
+      context.port.postMessage({ type: "SERVER_KEEPALIVE", timestamp: Date.now() })
     } catch (error) {
       console.warn("[InboxKey] Failed to send keepalive:", error)
     }
   }, 10000)
+}
+
+function stopKeepAlivePing(context: WatchPortContext): void {
+  if (context.keepAliveTimer) {
+    clearInterval(context.keepAliveTimer)
+    context.keepAliveTimer = undefined
+  }
 }
 
 /**
@@ -749,7 +778,7 @@ function deliverSessionUpdate(session: SessionState): void {
     return
   }
 
-  if (context.port) {
+  if (!context.disconnected) {
     try {
       context.port.postMessage({
         type: "SESSION_UPDATE",
@@ -794,7 +823,10 @@ function deliverSessionCompletion(
     return
   }
 
-  if (context.port) {
+  // Only the port that started this session is told about its outcome.
+  // Another port of the same tab may already run the replacement session
+  // and must not receive this session's cancellation or code.
+  if (!context.disconnected) {
     try {
       context.port.postMessage(message)
     } catch (error) {
@@ -810,6 +842,8 @@ function deliverSessionCompletion(
 
 /**
  * Remove session context mappings after completion or cancellation.
+ * The context is the one that started `sessionId`; its keep-alive timer
+ * is stopped only while it has not moved on to a newer session.
  */
 function cleanupSessionContext(
   sessionId: string,
@@ -819,11 +853,7 @@ function cleanupSessionContext(
 
   if (context.sessionId === sessionId) {
     context.sessionId = undefined
-  }
-
-  if (context.keepAliveTimer) {
-    clearInterval(context.keepAliveTimer)
-    context.keepAliveTimer = undefined
+    stopKeepAlivePing(context)
   }
 }
 
@@ -856,18 +886,6 @@ function serializeSession(session: SessionState) {
     pollsCompleted: session.pollsCompleted,
     lastUpdated: session.lastUpdated,
   }
-}
-
-/**
- * Fetch or create the port context for a tab.
- */
-function getOrCreateContext(tabId: number): WatchPortContext {
-  let context = tabContexts.get(tabId)
-  if (!context) {
-    context = { tabId }
-    tabContexts.set(tabId, context)
-  }
-  return context
 }
 
 /**
@@ -1008,10 +1026,11 @@ function handleClearCache(sendResponse: (response: any) => void) {
       // Clear session storage cache (ephemeral codes only)
       await chrome.storage.session.remove('inboxkey.popup_cache')
 
-      // Re-warm the cache with empty codes
+      // Re-warm the cache with empty codes. warmCache replaces the items
+      // held in memory; updateWithNewCodes would merge and keep them.
       const storage = await StorageFactory.create()
       const mailboxes = await storage.getMailboxes()
-      await popupCacheManager.updateWithNewCodes([], mailboxes.length, mailboxes)
+      await popupCacheManager.warmCache([], mailboxes.length, mailboxes)
 
       console.log("[Background] Popup cache cleared and refreshed")
       sendResponse({ success: true })

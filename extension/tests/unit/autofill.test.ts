@@ -27,12 +27,14 @@ vi.mock('../../src/lib/detection/split-input-detector', () => ({
 
 import {
   autofillCode,
+  attemptAutofill,
   isFieldFilledByInboxKey,
   getFieldFillTimestamp,
   clearAutofillTracking,
   findAndClickSubmitButton,
 } from '../../src/contents/autofill'
 import { findSubmitButton } from '../../src/contents/submit-button-finder'
+import { isDomainEnabled } from '../../src/lib/utils/domain'
 
 describe('Autofill', () => {
   let window: Window
@@ -309,6 +311,96 @@ describe('Autofill', () => {
       })
 
       expect(field.value).toBe('123456')
+    })
+  })
+
+  describe('fields inside a shadow root', () => {
+    it('should fill a connected field that lives in a shadow root', async () => {
+      const host = document.createElement('div')
+      document.body.appendChild(host)
+      const shadow = host.attachShadow({ mode: 'open' })
+      const field = document.createElement('input')
+      field.type = 'text'
+      shadow.appendChild(field)
+
+      // document.contains() does not cross the shadow boundary.
+      expect(document.contains(field)).toBe(false)
+      expect(field.isConnected).toBe(true)
+
+      const result = await autofillCode({ code: '123456', field })
+
+      expect(result).toBe(true)
+      expect(field.value).toBe('123456')
+    })
+
+    it('should still refuse a field in a detached shadow host', async () => {
+      const host = document.createElement('div')
+      const shadow = host.attachShadow({ mode: 'open' })
+      const field = document.createElement('input')
+      field.type = 'text'
+      shadow.appendChild(field)
+
+      const result = await autofillCode({ code: '123456', field })
+
+      expect(result).toBe(false)
+      expect(field.value).toBe('')
+    })
+  })
+
+  describe('attemptAutofill()', () => {
+    it('should report "filled" when the code was written', async () => {
+      const field = document.createElement('input')
+      field.type = 'text'
+      document.body.appendChild(field)
+
+      expect(await attemptAutofill({ code: '123456', field })).toBe('filled')
+      expect(field.value).toBe('123456')
+    })
+
+    it('should write nothing when the caller withdrew while the site setting was read', async () => {
+      const field = document.createElement('input')
+      field.type = 'text'
+      document.body.appendChild(field)
+
+      // Not stopped when the fill is requested, stopped by the time the
+      // asynchronous site check has finished.
+      let stopped = false
+      vi.mocked(isDomainEnabled).mockImplementationOnce(async () => {
+        stopped = true
+        return true
+      })
+
+      expect(await attemptAutofill({ code: '123456', field, shouldAbort: () => stopped })).toBe('failed')
+      expect(field.value).toBe('')
+    })
+
+    it('should report "failed" when the field cannot be filled', async () => {
+      const field = document.createElement('input')
+      field.type = 'text'
+      field.readOnly = true
+      document.body.appendChild(field)
+
+      expect(await attemptAutofill({ code: '123456', field })).toBe('failed')
+    })
+
+    it('should report "disabled" and leave the field alone when the site is disabled', async () => {
+      vi.mocked(isDomainEnabled).mockResolvedValueOnce(false)
+      const field = document.createElement('input')
+      field.type = 'text'
+      document.body.appendChild(field)
+
+      expect(await attemptAutofill({ code: '123456', field })).toBe('disabled')
+      expect(field.value).toBe('')
+    })
+
+    it('should keep autofillCode() returning false when the site is disabled', async () => {
+      vi.mocked(isDomainEnabled).mockResolvedValueOnce(false)
+      const field = document.createElement('input')
+      field.type = 'text'
+      document.body.appendChild(field)
+
+      expect(await autofillCode({ code: '123456', field })).toBe(false)
+      expect(field.value).toBe('')
     })
   })
 

@@ -22,7 +22,7 @@ import { findBestMatchingCode } from "@/lib/matching/code-matcher"
 import { StorageFactory } from "@/lib/storage/storage-factory"
 import { EmailPollingService, type CandidateRecord, type EmailLike, type ProviderId } from "@/lib/services/email-polling-service"
 import { createAdaptersFromMailboxes } from "@/lib/services/provider-adapter"
-import { SeenMessageStore } from "@/lib/services/seen-message-store"
+import { SeenMessageStore, SessionSeenScope, HIT_TTL_MS } from "@/lib/services/seen-message-store"
 import { SessionPoller } from "./session-poller"
 import { extractETLD } from "@/lib/matching/domain-affinity"
 import { isNewArrivalCandidateEligibleForAutofill, shouldSuppressMatch } from "@/lib/matching/eligibility"
@@ -71,6 +71,22 @@ const SMS_CANDIDATE_PRESESSION_GRACE_MS = 2 * 60_000
  * next early poll can replace the candidate with the latest code.
  */
 const SMS_AUTOFILL_SETTLE_MS = 5_000
+
+/**
+ * Prefix of the shared-store entry that records a message whose code was
+ * sent to a page. Kept for the store's hit TTL (24h) so the same message
+ * is never delivered twice, for example to the session that starts when
+ * the user asks the site to resend a code.
+ */
+const DELIVERED_KEY_PREFIX = "delivered:"
+
+/** Candidates a session keeps from one poll (the polling service's maximum). */
+const SESSION_POLL_CANDIDATE_LIMIT = 20
+
+/** Candidates one session poll hands to the popup, newest first. */
+const POPUP_FORWARD_LIMIT = 5
+
+const MAGIC_LINK_PREFIX = "magic-link:"
 
 type SessionStatus = "active" | "filled" | "timedout" | "canceled"
 type SessionChannel = 'email' | 'sms'
@@ -217,12 +233,26 @@ interface SessionMatcherCode {
   mailboxId?: string
   senderETLD?: string
   receivedAt?: number
+  /**
+   * Identity of the message the code came from
+   * (`provider:mailboxId:messageId`). Used to keep one pool entry per
+   * message and to deliver a message's code only once. Optional: entries
+   * persisted by versions that did not record it are still matched, they
+   * are just not covered by the delivered-once guard.
+   */
+  provenanceKey?: string
 }
 
 export interface SessionCodeResult {
   code: string
   timestamp: number
   source: string
+}
+
+/** A selected code plus the identity of its message (not sent to the page). */
+interface PollMatch {
+  code: SessionCodeResult
+  provenanceKey?: string
 }
 
 export type SessionCompletion =
@@ -246,7 +276,18 @@ interface PersistedSessions {
 export class SessionController {
   private sessions = new Map<string, SessionState>()
   private poller: SessionPoller  // V2: Replaces manual timer/alarm management
-  private readonly seenStore = new SeenMessageStore()
+  /**
+   * Per-session seen scopes, dropped when the session ends. In memory
+   * only: after a worker restart a session reads the recent messages
+   * again and its persisted pool is de-duplicated by provenance key.
+   */
+  private sessionSeen = new Map<string, SessionSeenScope>()
+  /**
+   * Delivered keys claimed in this worker lifetime. Checked and set
+   * without awaiting so two sessions that selected the same message in
+   * overlapping polls cannot both deliver it.
+   */
+  private claimedDeliveries = new Set<string>()
   /**
    * Set of session IDs currently capturing their first-poll baseline.
    * Set synchronously before any provider await; cleared in the same
@@ -257,9 +298,15 @@ export class SessionController {
    */
   private baselineCapturing = new Set<string>()
 
+  /**
+   * @param seenStore The persisted seen store. The background worker
+   *   passes the same instance to the popup handler; see SeenMessageStore
+   *   for why there must be only one.
+   */
   constructor(
     private readonly callbacks: SessionControllerCallbacks,
-    private readonly popupCacheManager?: PopupCacheManager
+    private readonly popupCacheManager?: PopupCacheManager,
+    private readonly seenStore: SeenMessageStore = new SeenMessageStore()
   ) {
     // V2: Initialize SessionPoller with callback to handlePoll
     this.poller = new SessionPoller(async (sessionId, pollIndex) => {
@@ -270,7 +317,17 @@ export class SessionController {
   /**
     * Load sessions from storage and resume any active watches.
     */
-  async initialize(): Promise<void> {
+  initialize(): Promise<void> {
+    // restoreSessions() registers the alarm listener before its first
+    // await, so the gate below is in place before any alarm can be
+    // dispatched. An alarm that woke the worker then waits until the
+    // sessions are back instead of finding none and being dropped.
+    const restored = this.restoreSessions()
+    this.poller.setReadyGate(restored)
+    return restored
+  }
+
+  private async restoreSessions(): Promise<void> {
     // V2: Initialize poller's alarm listener first
     await this.poller.initialize()
 
@@ -278,6 +335,11 @@ export class SessionController {
 
     Object.values(persisted).forEach((session) => {
       if (session.status === "active") {
+        // Earlier versions also pooled sign-in links. Only codes are ever
+        // sent to a page, so restored link entries are dropped.
+        if (Array.isArray(session.newArrivalCodes)) {
+          session.newArrivalCodes = session.newArrivalCodes.filter(isPoolCodeEntry)
+        }
         this.sessions.set(session.id, session)
         // Calculate poll times from stored pollSchedule (relative offsets from startedAt)
         const pollTimesMs = session.pollSchedule.map(absoluteTime => absoluteTime - session.startedAt)
@@ -402,11 +464,60 @@ export class SessionController {
     }
 
     // V2: Delegate to SessionPoller for cancellation
-    this.poller.cancelPolls(sessionId)
+    this.stopPolling(sessionId)
 
     this.sessions.delete(sessionId)
     await this.persistSessions()
     this.callbacks.onSessionCompleted(session, { status: "canceled" })
+  }
+
+  /**
+   * Cancel a session's remaining polls and release its seen scope.
+   * Called on every path that ends a session.
+   */
+  private stopPolling(sessionId: string): void {
+    this.poller.cancelPolls(sessionId)
+    this.sessionSeen.delete(sessionId)
+  }
+
+  /**
+   * Seen scope for a session's polls. Created on first use; a poll that
+   * outlives its session gets a throwaway scope instead of re-creating
+   * the entry that stopPolling() removed.
+   */
+  private getSeenScope(session: SessionState): SessionSeenScope {
+    let scope = this.sessionSeen.get(session.id)
+    if (!scope) {
+      scope = new SessionSeenScope(this.seenStore)
+      if (session.status === "active" && this.sessions.get(session.id) === session) {
+        this.sessionSeen.set(session.id, scope)
+      }
+    }
+    return scope
+  }
+
+  /**
+   * True when the message's code was already sent to a page, by this or
+   * any other session, including before a worker restart.
+   */
+  private async isDelivered(provenanceKey: string): Promise<boolean> {
+    const key = `${DELIVERED_KEY_PREFIX}${provenanceKey}`
+    return this.claimedDeliveries.has(key) || (await this.seenStore.hasSeen(key))
+  }
+
+  /**
+   * Claim the right to deliver a message's code. Synchronous on purpose:
+   * the caller checks the session is still active and claims in the same
+   * tick, so of two sessions that selected the same message only the
+   * first one delivers. Entries without a provenance key (restored from
+   * an older version) are not guarded and always pass.
+   */
+  private claimDelivery(provenanceKey: string | undefined): boolean {
+    if (!provenanceKey) return true
+    const key = `${DELIVERED_KEY_PREFIX}${provenanceKey}`
+    if (this.claimedDeliveries.has(key)) return false
+    this.claimedDeliveries.add(key)
+    return true
   }
 
   /**
@@ -444,7 +555,7 @@ export class SessionController {
     }
 
     try {
-      const code = await this.pollForCode(session)
+      const match = await this.pollForCode(session)
 
       // Re-check session state after the await. A concurrent poll
       // (skip-stall force-timeout below, or another tick that landed a
@@ -478,7 +589,7 @@ export class SessionController {
       //      bail out once `sessionStart + effectiveTimeout` has
       //      elapsed. Defends against hung adapters where every
       //      remaining poll would also skip.
-      if (code === 'skipped') {
+      if (match === 'skipped') {
         const isLastScheduledPoll = pollIndex === session.pollSchedule.length - 1
         const deadlineMs = session.sessionStart + session.effectiveTimeout * 1000
         const pastDeadline = Date.now() >= deadlineMs
@@ -495,7 +606,7 @@ export class SessionController {
             } catch { /* tab manager not loaded or no GM session */ }
           }
           await this.persistSessions()
-          this.poller.cancelPolls(sessionId)
+          this.stopPolling(sessionId)
           this.callbacks.onSessionCompleted(session, { status: "timedout" })
         }
         return
@@ -505,9 +616,44 @@ export class SessionController {
       session.pollsCompleted.sort((a, b) => a - b)
       session.lastUpdated = Date.now()
 
-      if (code) {
+      // Claim the message, then complete. The session was confirmed
+      // active above and nothing is awaited between that check, the claim
+      // and the delivery, so:
+      //  - a cancelled poll never claims (its message stays available to
+      //    the next session),
+      //  - two sessions cannot both deliver the same message (the loser
+      //    carries on polling as if this poll had found nothing),
+      //  - a claimed code always reaches its session; a cancel cannot
+      //    slip in between and leave the code claimed but undelivered.
+      const code = match && this.claimDelivery(match.provenanceKey) ? match.code : null
+
+      if (match && code) {
         session.status = "filled"
         session.lastCode = code
+        this.stopPolling(sessionId) // V2: Cancel remaining polls
+        this.callbacks.onSessionCompleted(session, { status: "filled", code })
+
+        if (match.provenanceKey) {
+          try {
+            await this.seenStore.add(
+              `${DELIVERED_KEY_PREFIX}${match.provenanceKey}`,
+              HIT_TTL_MS
+            )
+          } catch (error) {
+            console.warn("[SessionController] Failed to record delivery, continuing", error)
+          }
+        }
+        // Mark code as used in PopupCache (ephemeral only)
+        if (this.popupCacheManager) {
+          try {
+            await this.popupCacheManager.markCodeUsed(code.code)
+          } catch (error) {
+            console.warn(
+              "[SessionController] Failed to mark code as used, continuing",
+              error
+            )
+          }
+        }
         if (session.detectedChannels?.includes('sms')) {
           try {
             getMessagesTabManager().resetPollCount(session.id)
@@ -515,8 +661,6 @@ export class SessionController {
           } catch { /* tab manager not loaded or no GM session */ }
         }
         await this.persistSessions()
-        this.poller.cancelPolls(sessionId) // V2: Cancel remaining polls
-        this.callbacks.onSessionCompleted(session, { status: "filled", code })
         return
       }
 
@@ -532,7 +676,7 @@ export class SessionController {
           } catch { /* tab manager not loaded or no GM session */ }
         }
         await this.persistSessions()
-        this.poller.cancelPolls(sessionId) // V2: Clean up poller
+        this.stopPolling(sessionId) // V2: Clean up poller
         this.callbacks.onSessionCompleted(session, { status: "timedout" })
         return
       }
@@ -565,7 +709,7 @@ export class SessionController {
           } catch { /* tab manager not loaded or no GM session */ }
         }
         await this.persistSessions()
-        this.poller.cancelPolls(sessionId) // V2: Clean up poller
+        this.stopPolling(sessionId) // V2: Clean up poller
         this.callbacks.onSessionCompleted(session, { status: "timedout" })
         return
       }
@@ -591,7 +735,7 @@ export class SessionController {
    */
   private async pollForCode(
     session: SessionState
-  ): Promise<SessionCodeResult | null | 'skipped'> {
+  ): Promise<PollMatch | null | 'skipped'> {
     try {
       // Get appropriate storage for current mode (plaintext or encrypted)
       const storage = await StorageFactory.create()
@@ -655,8 +799,12 @@ export class SessionController {
       const emailKeyBatchByMailbox: Record<string, string[]> = {}
 
       try {
-        // Poll emails from all connected mailboxes (v2 API) - share seenStore to persist across polls
-        const pollingService = new EmailPollingService(adapters, this.seenStore)
+        // Poll all connected mailboxes (v2 API). The session reads through
+        // its own seen scope: the scope persists across this session's
+        // polls, and what other sessions or the popup already read does
+        // not hide a message from this one.
+        const seenScope = this.getSeenScope(session)
+        const pollingService = new EmailPollingService(adapters, seenScope)
         // Plumb the watch-session's expected shape (derived from the OTP
         // field's maxlength/inputMode at session start) into the
         // extractor's context. Without this, keyword-free SMS bodies
@@ -671,6 +819,10 @@ export class SessionController {
             charset: session.expected.charset,
           },
         }, {
+          // A session weighs every message of the poll against its page.
+          // The default of five would let newer unrelated messages push
+          // out the one code this page is waiting for.
+          keepTopN: SESSION_POLL_CANDIDATE_LIMIT,
           onAdapterBatch: (mailboxId: string, emails: EmailLike[]) => {
             for (const email of emails) {
               if (email.provider === 'google-messages') {
@@ -716,6 +868,7 @@ export class SessionController {
           adapterResults,
           smsBatchByMailbox,
           emailKeyBatchByMailbox,
+          seenScope,
         })
       } finally {
         this.baselineCapturing.delete(session.id)
@@ -740,7 +893,8 @@ export class SessionController {
     adapterResults: { mailboxId: string; success: boolean; error?: string }[]
     smsBatchByMailbox: Record<string, SmsBaselineEntry[]>
     emailKeyBatchByMailbox: Record<string, string[]>
-  }): Promise<SessionCodeResult | null> {
+    seenScope: SessionSeenScope
+  }): Promise<PollMatch | null> {
     const {
       session,
       channels,
@@ -750,6 +904,7 @@ export class SessionController {
       adapterResults,
       smsBatchByMailbox,
       emailKeyBatchByMailbox,
+      seenScope,
     } = args
 
     try {
@@ -766,7 +921,8 @@ export class SessionController {
         if (candidate.code) {
           // V2: Codes are ephemeral-only (stored in PopupCache via chrome.storage.session)
           // No persistence to chrome.storage.local
-          console.log(`[SessionController] Found code: ${candidate.code.value}`)
+          // Never log code material, only its length.
+          console.log(`[SessionController] Found code (${candidate.code.value.length} chars)`)
         }
 
         if (candidate.link) {
@@ -803,10 +959,17 @@ export class SessionController {
         return null  // SMS-only: don't match stale codes, let session timeout
       }
 
-      // Update popup cache if available (using ephemeral candidates)
-      if (this.popupCacheManager && candidates.length > 0) {
+      // Update popup cache if available (using ephemeral candidates).
+      // Each message is handed to the popup once: a session reads recent
+      // messages again that other sessions or a popup sync already
+      // processed, and adding those a second time would bring back items
+      // the user has cleared or already used.
+      const popupCandidates = candidates
+        .filter(candidate => seenScope.isFirstSighting(candidate.mailboxId, candidate.messageId))
+        .slice(0, POPUP_FORWARD_LIMIT)
+      if (this.popupCacheManager && popupCandidates.length > 0) {
         // Convert candidates to StoredCode format for PopupCache
-        const ephemeralCodes = candidates.flatMap(candidate => {
+        const ephemeralCodes = popupCandidates.flatMap(candidate => {
           const mailbox = mailboxes.find(m => m.id === candidate.mailboxId)
           if (!mailbox) return []
 
@@ -1017,12 +1180,29 @@ export class SessionController {
                 : candidate.from
             )
           : undefined
-        const codeValue = candidate.code
-          ? candidate.code.value
-          : candidate.link
-            ? `magic-link:${candidate.link.href}`
-            : undefined
+        // Only codes enter the pool. A sign-in link is offered in the
+        // popup and is never sent to a page, so a link-only message has
+        // nothing to contribute here.
+        const codeValue = candidate.code?.value
         if (!codeValue) continue
+        // One pool entry per message. After a worker restart the session
+        // reads the recent messages again (its seen scope is in memory
+        // only), which must not add a second entry. An entry restored
+        // from a version that did not record provenance is recognised by
+        // mailbox and code, and gains the key.
+        const pooled = session.newArrivalCodes.find(entry =>
+          entry.code === codeValue &&
+          (entry.provenanceKey
+            ? entry.provenanceKey === candidate.provenanceKey
+            : entry.mailboxId === candidate.mailboxId &&
+              entry.provider === candidate.provider)
+        )
+        if (pooled) {
+          if (!pooled.provenanceKey) {
+            pooled.provenanceKey = candidate.provenanceKey
+          }
+          continue
+        }
         // Receipt timestamp may be undefined for SMS when the relative
         // parser couldn't resolve a value; fall back to "now" for matcher
         // tie-breaking (the provenance gate already proved freshness).
@@ -1034,10 +1214,12 @@ export class SessionController {
           source,
           used: false,
           provider: candidate.provider,
-          siteMatch: candidate.link?.domain,
+          // No siteMatch: the domain of a link in the same message says
+          // nothing about who sent the code.
           mailboxId: candidate.mailboxId,
           senderETLD,
           receivedAt,
+          provenanceKey: candidate.provenanceKey,
         })
       }
 
@@ -1051,13 +1233,23 @@ export class SessionController {
 
       // ─── Provenance gate: only new-arrival candidates can autofill ──────
       // Drop entries from disconnected GM adapter outright (stale and
-      // cannot be revalidated). Email candidates still need domain
-      // affinity; SMS-provider candidates use the SMS channel provenance
-      // above because branded SMS sender labels are not domains.
-      const siteETLD = extractETLD(new URL(session.url).hostname)
-      const eligibleCodes = (session.newArrivalCodes ?? []).filter(c =>
-        isNewArrivalCandidateEligibleForAutofill({
+      // cannot be revalidated). Email candidates need a strict sender
+      // match with the page (same registrable domain or audited alias);
+      // SMS-provider candidates use the SMS channel provenance above
+      // because branded SMS sender labels are not domains.
+      //
+      // The whole pool is filtered on every poll, not only this poll's
+      // arrivals: a restored session comes back with its persisted pool,
+      // and another session may have delivered one of its messages in
+      // the meantime.
+      const sessionPageHost = new URL(session.url).hostname
+      const siteETLD = extractETLD(sessionPageHost)
+      const eligibleCodes: SessionMatcherCode[] = []
+      for (const c of session.newArrivalCodes ?? []) {
+        if (!isPoolCodeEntry(c)) continue
+        const eligible = isNewArrivalCandidateEligibleForAutofill({
           siteETLD,
+          pageHost: sessionPageHost,
           detectedChannels: session.detectedChannels,
           provider: c.provider,
           source: c.source,
@@ -1065,13 +1257,18 @@ export class SessionController {
           senderETLD: c.senderETLD,
           googleMessagesSessionExpired: gmSessionExpired,
         })
-      )
+        if (!eligible) continue
+        // Delivered-once guard. Entries without a provenance key cannot
+        // be guarded and pass through.
+        if (c.provenanceKey && (await this.isDelivered(c.provenanceKey))) continue
+        eligibleCodes.push(c)
+      }
 
       // Observability: when new-arrival candidates exist but all of them
       // get filtered out, log the senderETLDs so silent eligibility-gate
       // misses are diagnosable in one log read instead of code-tracing.
-      // Covers both branches above (GM-expired drops + affinity rejections),
-      // hence the broader "eligibility gate" wording.
+      // Covers every reason above (GM-expired drops, sender mismatches,
+      // already delivered), hence the broader "eligibility gate" wording.
       if ((session.newArrivalCodes?.length ?? 0) > 0 && eligibleCodes.length === 0) {
         const distinctSenders = [
           ...new Set(
@@ -1111,7 +1308,9 @@ export class SessionController {
       // unless the matched code's sender strictly matches the page
       // domain. See shouldSuppressMatch for the full predicate.
       const pageHost = new URL(session.url).hostname
-      const senderETLD = best.senderETLD || extractETLD(best.siteMatch || '')
+      // The sender is the only accepted evidence. A link domain from the
+      // same message (siteMatch) is deliberately not used as a fallback.
+      const senderETLD = best.senderETLD
       if (
         shouldSuppressMatch(
           POSITIVE_SIGNAL_GATE_ENABLED,
@@ -1133,22 +1332,15 @@ export class SessionController {
         return null
       }
 
-      // Mark code as used in PopupCache (ephemeral only)
-      if (this.popupCacheManager) {
-        try {
-          await this.popupCacheManager.markCodeUsed(best.code)
-        } catch (error) {
-          console.warn(
-            "[SessionController] Failed to mark code as used, continuing",
-            error
-          )
-        }
-      }
-
+      // The caller claims the message and marks the code used once it has
+      // confirmed the session is still active.
       return {
-        code: best.code,
-        source: best.source,
-        timestamp: best.timestamp,
+        code: {
+          code: best.code,
+          source: best.source,
+          timestamp: best.timestamp,
+        },
+        provenanceKey: best.provenanceKey,
       }
     } catch (error) {
       console.warn("[SessionController] Poll failed:", error)
@@ -1225,12 +1417,25 @@ function isNewArrivalCandidate(
   return !mailboxKeys.includes(candidate.provenanceKey)
 }
 
+/**
+ * A pool entry that holds a code. Tolerates entries written by older
+ * versions, which also pooled sign-in links under a `magic-link:` value.
+ */
+function isPoolCodeEntry(entry: SessionMatcherCode | null | undefined): entry is SessionMatcherCode {
+  return (
+    !!entry &&
+    typeof entry.code === 'string' &&
+    entry.code.length > 0 &&
+    !entry.code.startsWith(MAGIC_LINK_PREFIX)
+  )
+}
+
 function shouldDeferFreshSmsAutofill(
   code: SessionMatcherCode,
   now: number
 ): boolean {
   if (code.provider !== 'google-messages') return false
-  if (code.code.startsWith('magic-link:')) return false
+  if (code.code.startsWith(MAGIC_LINK_PREFIX)) return false
 
   const receivedAt = code.receivedAt ?? code.timestamp
   if (!Number.isFinite(receivedAt)) return false
