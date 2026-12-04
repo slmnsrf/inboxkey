@@ -144,37 +144,17 @@ export function extractOTPs(input: string, opts: OTPExtractOptions = {}): OTPCan
   const ranges = windows.length > 0 ? windows : [{ start: 0, end: text.length, reason: 'fallback-whole' }]
 
   // Extract raw matches in ranges, normalize, and score
-  const alphaLength = anchoredAlphaLength(opts, allowAlnum)
   const rawCandidates = findCandidatesInRanges(text, ranges, {
     allowAlnum,
     allowAlphaOnly,
-    anchoredAlphaLength: alphaLength,
+    anchoredAlphaLength: anchoredAlphaLength(opts, allowAlnum),
     expectedLength: opts.expectedLength,
     allowedNumericLengths: opts.allowedNumericLengths,
   })
 
-  const plausibleCandidates = rawCandidates
+  const viableCandidates = rawCandidates
     .filter(c => isPlausibleOtpCandidate(text, c))
     .filter(c => !usesWeakKeywords || hasWeakOtpCandidateSupport(text, c, opts))
-
-  // A capitalised word can read like a stated code ("your verification
-  // code is SECRET. Never share it. Code: 482913"). When the message
-  // also states a code with digits of the field's length, that one is
-  // the code; letter-only tokens were only admitted for lack of the
-  // option. A number that is not itself announced as a code ("Customer
-  // ID: 482913") does not displace a stated letter code.
-  const hasDigitCodeOfLength =
-    alphaLength !== undefined &&
-    plausibleCandidates.some(
-      c =>
-        c.code.length === alphaLength &&
-        /\d/.test(c.code) &&
-        endsWithCodeAnnouncement(text.slice(Math.max(0, c.start - 48), c.start))
-    )
-  const viableCandidates =
-    hasDigitCodeOfLength && !allowAlphaOnly
-      ? plausibleCandidates.filter(c => /\d/.test(c.code))
-      : plausibleCandidates
   if (viableCandidates.length === 0) return []
 
   // Score each candidate with context signals. The subject counts when
@@ -737,77 +717,96 @@ function anchoredAlphaLength(opts: OTPExtractOptions, allowAlnum: boolean): numb
   return length >= ANCHORED_ALPHA_MIN_LENGTH ? length : undefined
 }
 
-/** Own copy of the strong keyword matcher, so its state is not shared. */
-const CODE_KEYWORD_SCAN = new RegExp(
-  CODE_KEYWORDS_MATCHER.source,
-  CODE_KEYWORDS_MATCHER.flags.includes('g') ? CODE_KEYWORDS_MATCHER.flags : CODE_KEYWORDS_MATCHER.flags + 'g'
+/** Own copies of the keyword matchers, so their state is not shared. */
+const ANNOUNCING_KEYWORD_SCANS: ReadonlyArray<RegExp> = [CODE_KEYWORDS_MATCHER, CODE_WEAK_KEYWORDS_MATCHER].map(
+  re => new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g')
 )
 
 /**
- * What may stand between the keyword and the value it announces: "is",
- * a colon or equals sign, or a linking word followed by a colon
- * ("lautet:", "est :", "je:"). Anything else is a sentence about the
- * code ("code request is DENIED", "code request: DENIED"), not a
- * statement of it. The words are listed without accents, as the text is
- * compared after accents have been removed.
+ * What may stand between a code keyword and the value it announces.
+ *
+ * The value must be introduced directly: by a colon or equals sign, or
+ * by a linking word ("is", "lautet", "est"), optionally with a colon.
+ * Up to three words may come before that, because the keyword is often
+ * only the head of the phrase: "code de vérification est :", "code to
+ * sign in:", "kod weryfikacyjny to:". The words are listed without
+ * accents, as the text is compared after accents have been removed.
+ *
+ * A call-to-action on the line after a code ("482913" then "VERIFY") has
+ * no such introduction and does not match.
  */
-const ANNOUNCEMENT_GAP = /^\s*(?:is|[:=]|(?:is|ist|lautet|est|es|e|er|ar|jest|je)\s*[:=])\s*$/iu
+const ANNOUNCEMENT_GAP =
+  /^(?:[\s,]*[\p{L}\p{N}'’-]+){0,3}?\s*(?:[:=]|(?<![\p{L}\p{N}])(?:is|ist|lautet|est|es|e|er|ar|jest|je)\s*[:=]?)\s*$/iu
 
 /**
- * Linking words that are ordinary words in English and therefore count
- * only after a keyword of their own language: Polish "kod ... to:",
- * Finnish "...koodi on:". "We sent your code to: JORDAN" is a sentence
- * about the code.
+ * How the text before a token announces it as a code:
+ * - 'adjacent': the keyword stands directly before it ("the code RJKWMW")
+ * - 'stated': a keyword introduces it ("code is", "code:", "code est :")
+ * - null: neither
  */
-const SCOPED_ANNOUNCEMENT_GAPS: ReadonlyArray<{ gap: RegExp; keyword: RegExp }> = [
-  { gap: /^\s*to\s*[:=]\s*$/iu, keyword: /(?<![\p{L}\p{N}])kod(?![\p{L}\p{N}])/iu },
-  { gap: /^\s*on\s*[:=]\s*$/iu, keyword: /koodi/iu },
-]
-
-/** True when the text ends with a code keyword directly announcing a value. */
-function endsWithCodeAnnouncement(before: string): boolean {
+function codeAnnouncement(before: string): 'adjacent' | 'stated' | null {
   const normalized = normalizeKeywordText(before)
   let keywordEnd = -1
-  for (const m of normalized.matchAll(CODE_KEYWORD_SCAN)) {
-    keywordEnd = (m.index ?? 0) + m[0].length
+  for (const scan of ANNOUNCING_KEYWORD_SCANS) {
+    for (const m of normalized.matchAll(scan)) {
+      keywordEnd = Math.max(keywordEnd, (m.index ?? 0) + m[0].length)
+    }
   }
-  if (keywordEnd < 0) return false
+  if (keywordEnd < 0) return null
+  const gap = normalized.slice(keywordEnd)
+  if (/^\s*$/.test(gap)) return 'adjacent'
   // The matcher may take one boundary character after the keyword.
-  const gaps = [normalized.slice(keywordEnd), normalized.slice(keywordEnd - 1)]
-  if (gaps.some(gap => ANNOUNCEMENT_GAP.test(gap))) return true
-  const keywordContext = normalized.slice(Math.max(0, keywordEnd - 32), keywordEnd)
-  return SCOPED_ANNOUNCEMENT_GAPS.some(
-    scoped => scoped.keyword.test(keywordContext) && gaps.some(gap => scoped.gap.test(gap))
-  )
+  return ANNOUNCEMENT_GAP.test(gap) || ANNOUNCEMENT_GAP.test(normalized.slice(keywordEnd - 1))
+    ? 'stated'
+    : null
 }
 
 /** The value closes its line or its sentence: nothing reads on after it. */
 const ENDS_STATEMENT = /^(?:[.!]?[ \t]*(?:\n|$)|[.!][ \t])/
 
 /**
- * A letter-only token is a code only when the email states it as one:
- * written in capitals, exactly as long as the field expects, placed
- * directly after a code keyword and "is" or a colon with nothing in
- * between, and closing the line or sentence ("Your verification code is
- * RJKWMW.").
+ * A letter-only token is a code only when the email presents it as one.
+ * It has to be written in capitals and be exactly as long as the field
+ * expects, and one of these must hold:
  *
- * Capitalised prose does not follow that form. "PLEASE enter the code"
- * has no announcement before the word; "CODE IS LISTED BELOW" and
- * "CODE: PLEASE DO NOT SHARE" read on after it. A line written entirely
- * in capitals is skipped as well, since a capitalised word proves
- * nothing there.
+ * - a code keyword introduces it and it closes the line or sentence
+ *   ("Your verification code is RJKWMW.", "Votre code est : RJKWMW",
+ *   a keyword line followed by the code on its own line), or
+ * - the keyword stands directly before it ("Use the code RJKWMW to
+ *   sign in"), or
+ * - it opens the line and the keyword follows ("RJKWMW is your Acme
+ *   verification code").
+ *
+ * Capitalised prose does not follow these forms. "PLEASE enter the
+ * code" has no keyword before the word; "CODE IS LISTED BELOW" and
+ * "CODE: PLEASE DO NOT SHARE" read on after it; a button label such as
+ * "VERIFY" under the code has no introduction. A line whose other words
+ * are all in capitals is skipped as well, since a capitalised word
+ * proves nothing there.
  */
 function isAnchoredAlphaCode(text: string, at: number, raw: string, length: number): boolean {
   if (raw.length !== length || !/^[A-Z]+$/.test(raw)) return false
   const end = at + raw.length
-  if (!ENDS_STATEMENT.test(text.slice(end))) return false
 
   const lineStart = text.lastIndexOf('\n', at - 1) + 1
   const nextBreak = text.indexOf('\n', end)
   const line = text.slice(lineStart, nextBreak === -1 ? text.length : nextBreak)
-  if (!/\p{Ll}/u.test(line)) return false
+  // A code standing alone on its line is the usual email layout. Only a
+  // line with other words, all of them in capitals, is skipped.
+  const others = line.slice(0, at - lineStart) + line.slice(end - lineStart)
+  if (/\p{L}/u.test(others) && !/\p{Ll}/u.test(others)) return false
 
-  return endsWithCodeAnnouncement(text.slice(Math.max(0, at - 48), at))
+  const announcement = codeAnnouncement(text.slice(Math.max(0, at - 64), at))
+  if (announcement === 'adjacent') return true
+  if (announcement === 'stated' && ENDS_STATEMENT.test(text.slice(end))) return true
+
+  // Code first: "RJKWMW is your Acme verification code".
+  if (/\p{L}/u.test(line.slice(0, at - lineStart))) return false
+  const after = text.slice(end, end + 48).split('\n')[0]
+  return (
+    /^\s+(?:is|ist|est|es)\s+(?:your|ihr|dein|votre|ton|tu|su)\s/i.test(after) &&
+    ANNOUNCING_KEYWORD_SCANS.some(scan => normalizeKeywordText(after).search(new RegExp(scan.source, 'iu')) >= 0)
+  )
 }
 
 /**

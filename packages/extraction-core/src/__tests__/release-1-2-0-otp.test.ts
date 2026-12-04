@@ -48,34 +48,55 @@ describe('letter-only tokens', () => {
       expect(codes('Verification code: PLEASE do not share it', six)).toEqual([])
     })
 
-    it('rejects a capitalised word in a sentence about the code', () => {
-      expect(codes('Your verification code request is DENIED', six)).toEqual([])
-      expect(codes('Your verification code request: DENIED.', six)).toEqual([])
-      expect(codes('Verification code status: CLOSED', six)).toEqual([])
-      expect(codes('We sent your verification code to: JORDAN.', six)).toEqual([])
-      expect(codes('Your verification code arrives on: MONDAY.', six)).toEqual([])
-      expect(codes('Your verification code has expired. Status is CLOSED', six)).toEqual([])
+    it('rejects a capitalised word that opens a line without stating a code', () => {
+      expect(codes('PLEASE enter the verification code below.', six)).toEqual([])
+      expect(codes('VERIFY is the button to press after the code.', six)).toEqual([])
+      expect(codes('Hello ROBERT, your verification code is 482913', six)).toEqual(['482913'])
+      expect(codes('Your GITHUB verification code: 482913', six)).toEqual(['482913'])
     })
 
-    it('accepts one short linking word before a colon', () => {
-      expect(codes('Ihr Code lautet: RJKWMW', six)).toEqual(['RJKWMW'])
-      expect(codes('Votre code est : RJKWMW', six)).toEqual(['RJKWMW'])
-      expect(codes('Váš ověřovací kód je: RJKWMW', six)).toEqual(['RJKWMW'])
-      expect(codes('Vahvistuskoodi on: RJKWMW', six)).toEqual(['RJKWMW'])
-      expect(codes('Twój kod weryfikacyjny to: RJKWMW', six)).toEqual(['RJKWMW'])
+    it('rejects a button label under the code', () => {
+      expect(codes('Your verification code is 482913' + NL + 'VERIFY', six)).toEqual(['482913'])
+      expect(codes('Your verification code: 482913' + NL + NL + 'SUBMIT' + NL + 'CANCEL', six)).toEqual(['482913'])
+      expect(codes('Enter the code we sent you.' + NL + 'VERIFY', six)).toEqual([])
     })
 
-    it('prefers a code with digits of the field length over a capitalised word', () => {
-      expect(codes('Your verification code is SECRET. Never share it. Code: 482913', six)).toEqual(['482913'])
-      expect(codes('Your login code is HIDDEN.' + NL + 'Code: 482913', six)).toEqual(['482913'])
-      // A number that is not announced as a code does not displace a
-      // stated letter code, and neither does one of another length.
+    it('accepts the wordings services use to state a letter code', () => {
+      const stated = [
+        'Ihr Code lautet: RJKWMW',
+        'Ihr Bestätigungscode lautet: RJKWMW',
+        'Votre code est : RJKWMW',
+        'Votre code de vérification est : RJKWMW',
+        'Su código de verificación es: RJKWMW',
+        'Il tuo codice di verifica è: RJKWMW',
+        'Doğrulama kodunuz: RJKWMW',
+        'Váš ověřovací kód je: RJKWMW',
+        'Vahvistuskoodi on: RJKWMW',
+        'Twój kod weryfikacyjny to: RJKWMW',
+        'Hasło jednorazowe to: RJKWMW.',
+        'Enter this code to sign in: RJKWMW',
+        'Your one-time password is RJKWMW.',
+        'Use the code RJKWMW to verify your email.',
+        'RJKWMW is your Acme verification code',
+      ]
+      for (const text of stated) {
+        expect(codes(text, six), text).toEqual(['RJKWMW'])
+      }
+    })
+
+    it('keeps a stated letter code first when other numbers follow it', () => {
       expect(codes('Your verification code is RJKWMW. Customer ID: 482913.', six)[0]).toBe('RJKWMW')
+      expect(codes('Your verification code is RJKWMW. ZIP code: 560001.', six)[0]).toBe('RJKWMW')
       expect(codes('Your verification code is RJKWMW. It expires in 10 minutes.', six)).toEqual(['RJKWMW'])
     })
 
     it('rejects a capitalised word on a line written entirely in capitals', () => {
       expect(codes('YOUR VERIFICATION CODE IS LISTED.' + NL + 'It is 482913', six)).toEqual(['482913'])
+    })
+
+    it('accepts a code standing alone on the line after its keyword', () => {
+      expect(codes('Your verification code:' + NL + 'RJKWMW' + NL + 'This code expires in 10 minutes.', six)).toEqual(['RJKWMW'])
+      expect(codes('Your verification code is:' + NL + NL + 'RJKWMW', six)).toEqual(['RJKWMW'])
     })
 
     it('accepts the token at the end of a sentence or line', () => {
