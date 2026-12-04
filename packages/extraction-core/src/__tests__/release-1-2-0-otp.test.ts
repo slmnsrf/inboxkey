@@ -11,11 +11,41 @@ const codes = (text: string, opts: OTPExtractOptions = {}): string[] =>
   extractOTPs(text, opts).map(c => c.code)
 
 describe('letter-only tokens', () => {
-  it('are not admitted by an alphanumeric charset expectation', () => {
+  it('are not admitted by an alphanumeric charset expectation alone', () => {
     const text = 'Your verification code is ABCDEF'
     expect(codes(text, { expectedCharset: 'alnum' })).toEqual([])
     expect(codes(text, { expectedShape: { charset: 'alnum' } })).toEqual([])
-    expect(codes(text, { expectedShape: { len: 6, charset: 'alnum' } })).toEqual([])
+  })
+
+  describe('with an alphanumeric field of known length', () => {
+    const six: OTPExtractOptions = { expectedShape: { len: 6, charset: 'alnum' } }
+
+    it('accepts a capitalised token stated right after the keyword', () => {
+      expect(codes('Your verification code is RJKWMW', six)).toEqual(['RJKWMW'])
+      expect(codes('Verification code: RJKWMW', six)).toEqual(['RJKWMW'])
+      expect(codes('Your code is RJKWMW', { expectedLength: 6, expectedCharset: 'alnum' })).toEqual(['RJKWMW'])
+    })
+
+    it('rejects capitalised prose near a keyword', () => {
+      expect(codes('VERIFY YOUR EMAIL. Enter the code we sent you.', six)).toEqual([])
+      expect(codes('PLEASE enter the verification code below.', six)).toEqual([])
+      expect(codes('Your verification code: please check the app. THANKS', six)).toEqual([])
+    })
+
+    it('rejects a token of another length or in lower case', () => {
+      expect(codes('Your verification code is RJKWMWX', six)).toEqual([])
+      expect(codes('Your verification code is RJKW', six)).toEqual([])
+      expect(codes('Your verification code is listed below', six)).toEqual([])
+      expect(codes('Your verification code is hidden', six)).toEqual([])
+    })
+
+    it('keeps the numeric code when words surround it', () => {
+      expect(codes('PLEASE VERIFY. Your verification code is 482913', six)).toEqual(['482913'])
+    })
+
+    it('needs a digits-or-letters field: a numeric field never takes letters', () => {
+      expect(codes('Your verification code is RJKWMW', { expectedShape: { len: 6, charset: 'digits' } })).toEqual([])
+    })
   })
 
   it('are admitted only by the explicit allowAlphaOnly option', () => {
@@ -62,6 +92,18 @@ describe('commercial context veto', () => {
       expect(codes(text)).toEqual([])
     })
   }
+})
+
+describe('commercial wording in a neighbouring sentence', () => {
+  it('keeps a code that its own sentence states outright', () => {
+    expect(codes('Your verification code is 482913. Save 20% on your next purchase.')).toEqual(['482913'])
+    expect(codes('Get 15% off your next order!\nYour login code is 482913')).toEqual(['482913'])
+  })
+
+  it('still drops a code offered in the commercial sentence itself', () => {
+    expect(codes('Use code 482913 to save 20% on your next purchase.')).toEqual([])
+    expect(codes('Your discount code is 482913. Save 20% today.')).toEqual([])
+  })
 })
 
 describe('phone number veto', () => {

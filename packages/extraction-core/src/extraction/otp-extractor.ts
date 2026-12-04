@@ -147,6 +147,7 @@ export function extractOTPs(input: string, opts: OTPExtractOptions = {}): OTPCan
   const rawCandidates = findCandidatesInRanges(text, ranges, {
     allowAlnum,
     allowAlphaOnly,
+    anchoredAlphaLength: anchoredAlphaLength(opts, allowAlnum),
     expectedLength: opts.expectedLength,
     allowedNumericLengths: opts.allowedNumericLengths,
   })
@@ -540,6 +541,8 @@ function findCandidatesInRanges(
   cfg: {
     allowAlnum: boolean;
     allowAlphaOnly: boolean;
+    /** Exact length at which an announced letter-only code is accepted. */
+    anchoredAlphaLength?: number;
     expectedLength?: number;
     allowedNumericLengths?: number[];
   }
@@ -584,10 +587,15 @@ function findCandidatesInRanges(
       let m: RegExpExecArray | null
       while ((m = re.exec(slice))) {
         const raw = m[1] ?? m[0]
-        const norm = normalizeCode(raw, {
-          allowAlnum: cfg.allowAlnum,
-          allowAlphaOnly: cfg.allowAlphaOnly,
-        })
+        const norm =
+          normalizeCode(raw, {
+            allowAlnum: cfg.allowAlnum,
+            allowAlphaOnly: cfg.allowAlphaOnly,
+          }) ??
+          (cfg.anchoredAlphaLength !== undefined &&
+          isAnchoredAlphaCode(text, start + m.index + m[0].indexOf(raw), raw, cfg.anchoredAlphaLength)
+            ? raw
+            : null)
         if (!norm) continue
         const charset: OtpCharset = /^[0-9]+$/.test(norm) ? 'digits' : 'alnum'
         const len = norm.length
@@ -691,6 +699,45 @@ function normalizeCode(
  */
 function shouldAllowAlphaOnly(opts: OTPExtractOptions): boolean {
   return opts.allowAlphaOnly === true
+}
+
+/** Shortest letter-only code accepted, same floor as the explicit option. */
+const ANCHORED_ALPHA_MIN_LENGTH = 6
+
+/**
+ * Length at which a letter-only code may be accepted without the
+ * explicit option: the page field is known to take letters and to have
+ * exactly this many characters.
+ */
+function anchoredAlphaLength(opts: OTPExtractOptions, allowAlnum: boolean): number | undefined {
+  if (!allowAlnum) return undefined
+  const charset = opts.expectedShape?.charset ?? opts.expectedCharset
+  const length = opts.expectedShape?.len ?? opts.expectedLength
+  if (charset !== 'alnum' || length === undefined) return undefined
+  return length >= ANCHORED_ALPHA_MIN_LENGTH ? length : undefined
+}
+
+/** A strong code keyword somewhere in the text, tested without regex state. */
+const CODE_KEYWORD_PRESENT = new RegExp(
+  CODE_KEYWORDS_MATCHER.source,
+  CODE_KEYWORDS_MATCHER.flags.replace('g', '')
+)
+
+/** The text ends by announcing a value: "... is", "...:", "... =". */
+const ANNOUNCES_VALUE = /(?::|=|(?<![\p{L}\p{N}])is)\s*$/iu
+
+/**
+ * A letter-only token is a code only when the email states it as one:
+ * written in capitals, exactly as long as the field expects, and placed
+ * directly after a code keyword and "is" or a colon ("Your verification
+ * code is RJKWMW"). Capitalised prose near a keyword ("VERIFY YOUR
+ * EMAIL", "PLEASE enter the code") does not follow that form.
+ */
+function isAnchoredAlphaCode(text: string, at: number, raw: string, length: number): boolean {
+  if (raw.length !== length || !/^[A-Z]+$/.test(raw)) return false
+  const before = text.slice(Math.max(0, at - 48), at)
+  if (!ANNOUNCES_VALUE.test(before)) return false
+  return CODE_KEYWORD_PRESENT.test(normalizeKeywordText(before))
 }
 
 /**
@@ -922,7 +969,7 @@ function isPlausibleOtpCandidate(text: string, c: InternalCandidate): boolean {
   if (isCssToken(text, c)) return false
   if (isSmsAppHashToken(text, c)) return false
   if (isDateOrdinal(c.code)) return false
-  if (isCommercialCodeContext(around)) return false
+  if (isCommercialCodeContext(around, candidateSentence(text, c).toLowerCase())) return false
   if (isSoftwareCodeContext(around)) return false
   if (isStandaloneYear(c.code) && !hasStrongOtpContext(around)) return false
   // Universal password-reset/management guard. Catches keyword-strong
@@ -1039,8 +1086,24 @@ const COMMERCIAL_CONTEXT_PATTERNS: ReadonlyArray<RegExp> = [
   /\blifetime\s+(?:license|deal|access)\b/i,
 ]
 
-function isCommercialCodeContext(around: string): boolean {
-  return COMMERCIAL_CONTEXT_PATTERNS.some(p => p.test(around))
+function isCommercialCodeContext(around: string, sentence: string): boolean {
+  if (!COMMERCIAL_CONTEXT_PATTERNS.some(p => p.test(around))) return false
+  // A sentence that states the code outright ("Your verification code is
+  // 482913.") keeps it when the commercial wording sits in a neighbouring
+  // sentence, such as a promotional line in the footer.
+  if (hasStrongOtpContext(sentence) && !COMMERCIAL_CONTEXT_PATTERNS.some(p => p.test(sentence))) {
+    return false
+  }
+  return true
+}
+
+/** The sentence or line that contains the candidate. */
+function candidateSentence(text: string, c: InternalCandidate): string {
+  const before = text.slice(Math.max(0, c.start - 160), c.start)
+  const after = text.slice(c.end, Math.min(text.length, c.end + 160))
+  const head = before.split(/[.!?]\s|\n/).pop() ?? ''
+  const tail = after.split(/[.!?](?:\s|$)|\n/)[0] ?? ''
+  return head + text.slice(c.start, c.end) + tail
 }
 
 function isSoftwareCodeContext(around: string): boolean {

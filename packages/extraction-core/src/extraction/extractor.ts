@@ -223,7 +223,20 @@ function isTrustedSubjectCandidate(
   if (keyword && !GENERIC_SUBJECT_KEYWORDS.has(keyword)) return true
 
   const raw = (candidate.raw ?? candidate.code).toLowerCase()
-  return subject.toLowerCase().startsWith(raw)
+  const lowered = subject.toLowerCase()
+  if (lowered.startsWith(raw)) return true
+  // A generic keyword still counts when the subject states the value
+  // right after it: "Your Acme code: 482913", "Your code is 482913".
+  if (!keyword) return false
+  const at = lowered.indexOf(raw)
+  return at > 0 && new RegExp(
+    `(?<![\\p{L}\\p{N}])${escapeForRegExp(keyword)}\\s*(?::|=|-|is(?![\\p{L}\\p{N}]))\\s*$`,
+    'u'
+  ).test(lowered.slice(0, at))
+}
+
+function escapeForRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
 /** Minimal HTML→text conversion (MV3 worker-safe). */

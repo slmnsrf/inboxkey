@@ -192,6 +192,13 @@ describe('subject fallback gate', () => {
     }
   })
 
+  it('accepts a subject that states the value right after the keyword', () => {
+    for (const subject of ['Your Acme code: 482913', 'Your Acme code is 482913', 'Acme code - 482913']) {
+      const r = extractFromEmail({ subject, text: '' }, {})
+      expect(r.otps[0]?.code, subject).toBe('482913')
+    }
+  })
+
   it('accepts a subject that opens with the code', () => {
     const r = extractFromEmail(
       { subject: '482913 is your Acme code', text: 'Thanks for signing in.' },

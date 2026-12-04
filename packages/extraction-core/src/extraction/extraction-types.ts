@@ -75,8 +75,10 @@ export { DOMAIN_ALIASES, WATCH_SESSION_SCORING } from '../matching/scoring-confi
  *             "tek seferlik sifreniz: 123456"
  *   '6' - detection reliability pass:
  *           - letter-only tokens need the explicit allowAlphaOnly
- *             option; an alphanumeric charset expectation alone no
- *             longer admits ordinary words
+ *             option, or a capitalised token of the field's exact
+ *             length stated right after a code keyword; an
+ *             alphanumeric charset expectation alone no longer admits
+ *             ordinary words
  *           - commercial and phone vetoes look at the candidate's own
  *             shape and wording instead of any nearby everyday word
  *           - footer penalty is skipped for a code next to its keyword
