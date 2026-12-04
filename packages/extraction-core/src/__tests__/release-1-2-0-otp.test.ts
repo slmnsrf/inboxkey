@@ -78,6 +78,15 @@ describe('letter-only tokens', () => {
         'Your one-time password is RJKWMW.',
         'Use the code RJKWMW to verify your email.',
         'RJKWMW is your Acme verification code',
+        'Enter RJKWMW as your verification code.',
+        'OTP: RJKWMW',
+        'VERIFICATION CODE: RJKWMW',
+        'Your verification code is <b>RJKWMW</b>.',
+        'Your verification code is RJKWMW, valid for 10 minutes.',
+        'Your verification code is "RJKWMW".',
+        'Your verification code (RJKWMW) expires in 10 minutes.',
+        'Verification code - RJKWMW',
+        'RJKWMW' + NL + 'is your verification code',
       ]
       for (const text of stated) {
         expect(codes(text, six), text).toEqual(['RJKWMW'])
@@ -87,6 +96,9 @@ describe('letter-only tokens', () => {
     it('keeps a stated letter code first when other numbers follow it', () => {
       expect(codes('Your verification code is RJKWMW. Customer ID: 482913.', six)[0]).toBe('RJKWMW')
       expect(codes('Your verification code is RJKWMW. ZIP code: 560001.', six)[0]).toBe('RJKWMW')
+      expect(
+        codes('Your verification code is RJKWMW, valid for 10 minutes. Customer ID: 482913.', six)[0]
+      ).toBe('RJKWMW')
       expect(codes('Your verification code is RJKWMW. It expires in 10 minutes.', six)).toEqual(['RJKWMW'])
     })
 

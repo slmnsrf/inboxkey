@@ -725,8 +725,9 @@ const ANNOUNCING_KEYWORD_SCANS: ReadonlyArray<RegExp> = [CODE_KEYWORDS_MATCHER, 
 /**
  * What may stand between a code keyword and the value it announces.
  *
- * The value must be introduced directly: by a colon or equals sign, or
- * by a linking word ("is", "lautet", "est"), optionally with a colon.
+ * The value must be introduced directly: by a colon, equals sign or
+ * spaced dash, or by a linking word ("is", "lautet", "est"), optionally
+ * with a colon.
  * Up to three words may come before that, because the keyword is often
  * only the head of the phrase: "code de vérification est :", "code to
  * sign in:", "kod weryfikacyjny to:". The words are listed without
@@ -736,7 +737,7 @@ const ANNOUNCING_KEYWORD_SCANS: ReadonlyArray<RegExp> = [CODE_KEYWORDS_MATCHER, 
  * no such introduction and does not match.
  */
 const ANNOUNCEMENT_GAP =
-  /^(?:[\s,]*[\p{L}\p{N}'’-]+){0,3}?\s*(?:[:=]|(?<![\p{L}\p{N}])(?:is|ist|lautet|est|es|e|er|ar|jest|je)\s*[:=]?)\s*$/iu
+  /^(?:[\s,]*[\p{L}\p{N}'’-]+){0,3}?\s*(?:[:=]|\s[-–—]|(?<![\p{L}\p{N}])(?:is|ist|lautet|est|es|e|er|ar|jest|je)\s*[:=]?)\s*$/iu
 
 /**
  * How the text before a token announces it as a code:
@@ -745,7 +746,8 @@ const ANNOUNCEMENT_GAP =
  * - null: neither
  */
 function codeAnnouncement(before: string): 'adjacent' | 'stated' | null {
-  const normalized = normalizeKeywordText(before)
+  // An opening quote or bracket belongs to the value, not to the wording.
+  const normalized = normalizeKeywordText(before.replace(/[("'“‘«]$/u, ''))
   let keywordEnd = -1
   for (const scan of ANNOUNCING_KEYWORD_SCANS) {
     for (const m of normalized.matchAll(scan)) {
@@ -761,8 +763,12 @@ function codeAnnouncement(before: string): 'adjacent' | 'stated' | null {
     : null
 }
 
-/** The value closes its line or its sentence: nothing reads on after it. */
-const ENDS_STATEMENT = /^(?:[.!]?[ \t]*(?:\n|$)|[.!][ \t])/
+/**
+ * The value closes its line, sentence or clause: punctuation or the end
+ * of the line follows, not another word. A space before the punctuation
+ * is allowed, as removing markup around a code leaves one ("RJKWMW .").
+ */
+const ENDS_STATEMENT = /^[ \t]*[)"'”’»]?(?:[.!,;](?:[ \t\n]|$)|[ \t]*(?:\n|$))/
 
 /**
  * A letter-only token is a code only when the email presents it as one.
@@ -774,14 +780,14 @@ const ENDS_STATEMENT = /^(?:[.!]?[ \t]*(?:\n|$)|[.!][ \t])/
  *   a keyword line followed by the code on its own line), or
  * - the keyword stands directly before it ("Use the code RJKWMW to
  *   sign in"), or
- * - it opens the line and the keyword follows ("RJKWMW is your Acme
- *   verification code").
+ * - "is your" or "as your" and the keyword follow it ("RJKWMW is your
+ *   Acme verification code", "Enter RJKWMW as your verification code").
  *
  * Capitalised prose does not follow these forms. "PLEASE enter the
  * code" has no keyword before the word; "CODE IS LISTED BELOW" and
  * "CODE: PLEASE DO NOT SHARE" read on after it; a button label such as
- * "VERIFY" under the code has no introduction. A line whose other words
- * are all in capitals is skipped as well, since a capitalised word
+ * "VERIFY" under the code has no introduction. A sentence written
+ * entirely in capitals is skipped as well, since a capitalised word
  * proves nothing there.
  */
 function isAnchoredAlphaCode(text: string, at: number, raw: string, length: number): boolean {
@@ -791,20 +797,24 @@ function isAnchoredAlphaCode(text: string, at: number, raw: string, length: numb
   const lineStart = text.lastIndexOf('\n', at - 1) + 1
   const nextBreak = text.indexOf('\n', end)
   const line = text.slice(lineStart, nextBreak === -1 ? text.length : nextBreak)
-  // A code standing alone on its line is the usual email layout. Only a
-  // line with other words, all of them in capitals, is skipped.
+  // A shouted line proves nothing about a capitalised word ("YOUR LOGIN
+  // CODE IS LISTED BELOW"). A short label in capitals is a different
+  // thing and common ("OTP: RJKWMW", "VERIFICATION CODE: RJKWMW").
   const others = line.slice(0, at - lineStart) + line.slice(end - lineStart)
-  if (/\p{L}/u.test(others) && !/\p{Ll}/u.test(others)) return false
+  const otherWords = others.match(/\p{L}{2,}/gu) ?? []
+  if (otherWords.length >= 3 && !/\p{Ll}/u.test(others)) return false
 
   const announcement = codeAnnouncement(text.slice(Math.max(0, at - 64), at))
   if (announcement === 'adjacent') return true
-  if (announcement === 'stated' && ENDS_STATEMENT.test(text.slice(end))) return true
+  // A value set in quotes or brackets is delimited by them.
+  const wrapped = /[("'“‘«]$/u.test(text.slice(Math.max(0, at - 1), at)) && /^[)"'”’»]/u.test(text.slice(end, end + 1))
+  if (announcement === 'stated' && (wrapped || ENDS_STATEMENT.test(text.slice(end)))) return true
 
-  // Code first: "RJKWMW is your Acme verification code".
-  if (/\p{L}/u.test(line.slice(0, at - lineStart))) return false
-  const after = text.slice(end, end + 48).split('\n')[0]
+  // Code first: "RJKWMW is your Acme verification code", "Enter RJKWMW
+  // as your verification code". The wording may continue on the next line.
+  const after = text.slice(end, end + 64)
   return (
-    /^\s+(?:is|ist|est|es)\s+(?:your|ihr|dein|votre|ton|tu|su)\s/i.test(after) &&
+    /^\s+(?:is|as|ist|est|es)\s+(?:your|ihr|dein|votre|ton|tu|su)\s/i.test(after) &&
     ANNOUNCING_KEYWORD_SCANS.some(scan => normalizeKeywordText(after).search(new RegExp(scan.source, 'iu')) >= 0)
   )
 }
