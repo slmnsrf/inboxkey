@@ -27,6 +27,7 @@ import {
   getAriaDescribedbyText,
   getAriaLabelledbyText,
   getAccessibleAncestorContextText,
+  getAutocompleteTokens,
   getExplicitLabelText,
   getMatchingAutocompleteToken,
 } from './detection-utils'
@@ -37,10 +38,54 @@ import {
   ATTRIBUTE_PATTERNS,
   AUTOCOMPLETE_VALUES,
   CAPTCHA_ATTRIBUTE_PATTERN,
+  DATE_MASK_PLACEHOLDER,
   NUMERIC_INPUT_MODES,
+  PASSWORD_AUTOCOMPLETE_TOKENS,
   TYPICAL_CODE_LENGTHS,
+  getNonCodeAutocompleteToken,
   isExcluded,
+  isGenericIdentifier,
+  matchesCodeIdentifier,
+  stripOtpPasswordPhrases,
 } from './patterns'
+
+/**
+ * Password keywords checked against a field's programmatic attributes
+ * (21 languages): English, Spanish, Portuguese, German, French, Italian,
+ * Dutch, Swedish, Finnish, Danish, Norwegian, Polish, Czech, Turkish,
+ * Russian, Ukrainian, Arabic, Hindi, Japanese, Korean, Chinese.
+ *
+ * One-time-password wording (`oneTimePassword`, `one-time-password`,
+ * `passwordless-code`) is removed from the value before this pattern
+ * runs, see stripOtpPasswordPhrases.
+ */
+const PASSWORD_ATTRIBUTE_PATTERN = new RegExp(
+  'password|passwd|pwd|' +                // English
+  'contraseña|contrasena|clave|' +        // Spanish
+  'senha|' +                               // Portuguese
+  'passwort|kennwort|' +                   // German
+  'motdepasse|mot.?de.?passe|' +           // French (require full phrase; bare "mot"/"passe" false-matched "motif", "remote")
+  'wachtwoord|' +                          // Dutch
+  'lösenord|losenord|' +                   // Swedish
+  'salasana|' +                            // Finnish
+  'adgangskode|kodeord|' +                 // Danish
+  'passord|' +                             // Norwegian
+  'hasło|haslo|' +                         // Polish
+  'heslo|' +                               // Czech
+  'şifre|sifre|parola|' +                  // Turkish
+  'пароль|' +                              // Russian + Ukrainian
+  'كلمة|المرور|كلمه|السر|' +              // Arabic
+  'पासवर्ड|' +                             // Hindi
+  'パスワード|' +                           // Japanese
+  '비밀번호|' +                             // Korean
+  '密码|密碼',                              // Chinese
+  'i'
+)
+
+/** True when an attribute name or value names a password field. */
+function hasPasswordKeyword(text: string): boolean {
+  return PASSWORD_ATTRIBUTE_PATTERN.test(stripOtpPasswordPhrases(text))
+}
 
 /**
  * Result of Tier 1 fast-path detection
@@ -189,7 +234,7 @@ function getNearbyText(input: HTMLInputElement, extended = false): string {
 
     if (cumulativeLength >= cumulativeCap) break
 
-    const next = element.parentElement
+    const next: HTMLElement | null = element.parentElement
     if (!next) break
 
     if (extended) {
@@ -414,34 +459,10 @@ export function detectTier1(
 
   // Check ALL attributes for password-related patterns (21 languages)
   // CRITICAL: Catches custom attributes like comefrom="HpAuthSetPassword"
-  // Covers: English, Spanish, Portuguese, German, French, Italian, Dutch,
-  // Swedish, Finnish, Danish, Norwegian, Polish, Czech, Turkish, Russian,
-  // Ukrainian, Arabic, Hindi, Japanese, Korean, Chinese
   //
-  // IMPORTANT: Excludes "one-time-password" (valid OTP autocomplete value)
-  const passwordAttributePattern = new RegExp(
-    '(?!one.?time.?password)(' +            // Negative lookahead for "one-time-password"
-    'password|passwd|pwd|' +                // English
-    'contraseña|contrasena|clave|' +        // Spanish
-    'senha|' +                               // Portuguese
-    'passwort|kennwort|' +                   // German
-    'motdepasse|mot.?de.?passe|' +           // French (require full phrase; bare "mot"/"passe" false-matched "motif", "remote")
-    'wachtwoord|' +                          // Dutch
-    'lösenord|losenord|' +                   // Swedish
-    'salasana|' +                            // Finnish
-    'adgangskode|kodeord|' +                 // Danish
-    'passord|' +                             // Norwegian
-    'hasło|haslo|' +                         // Polish
-    'heslo|' +                               // Czech
-    'şifre|sifre|parola|' +                  // Turkish
-    'пароль|' +                              // Russian + Ukrainian
-    'كلمة|المرور|كلمه|السر|' +              // Arabic
-    'पासवर्ड|' +                             // Hindi
-    'パスワード|' +                           // Japanese
-    '비밀번호|' +                             // Korean
-    '密码|密碼)',                             // Chinese
-    'i'
-  )
+  // One-time-password identifiers (oneTimePassword, one_time_password,
+  // one-time-password, passwordless-code) are exempt: hasPasswordKeyword
+  // strips that wording first, so only a real password keyword rejects.
 
   // Descriptive attributes whose text content is already validated by
   // Layer 6 (context validator) with proper OTP allow-lists.
@@ -454,10 +475,7 @@ export function detectTier1(
       continue
     }
 
-    if (
-      passwordAttributePattern.test(attr.name) ||
-      passwordAttributePattern.test(attr.value)
-    ) {
+    if (hasPasswordKeyword(attr.name) || hasPasswordKeyword(attr.value)) {
       cooldown.markRejected(input)
       return {
         detected: false,
@@ -483,11 +501,22 @@ export function detectTier1(
     }
   }
 
-  // Extract attributes once for reuse
-  const name = input.name?.toLowerCase() || ''
-  const id = input.id?.toLowerCase() || ''
-  const identifier = name || id
+  // Extract attributes once for reuse. The original-case values are kept
+  // for token matching (camelCase boundaries); the lowercase ones feed
+  // the exclusion patterns and the reason text.
+  const rawName = input.name || ''
+  const rawId = input.id || ''
   const maxLength = input.maxLength
+
+  // The name identifies the field; the id is consulted when there is no
+  // name or the name is generic (name="field3" id="verification-code").
+  const candidates: Array<{ attribute: 'name' | 'id'; raw: string; value: string }> = []
+  if (rawName) {
+    candidates.push({ attribute: 'name', raw: rawName, value: rawName.toLowerCase() })
+  }
+  if (rawId && (!rawName || isGenericIdentifier(rawName))) {
+    candidates.push({ attribute: 'id', raw: rawId, value: rawId.toLowerCase() })
+  }
 
   // Skip zip/postal codes explicitly FIRST (before general exclusion
   // patterns). Two matching modes:
@@ -495,9 +524,11 @@ export function detectTier1(
   //     etc. (compound match) -> always reject.
   //   - Short maxLength + name contains "zip" / "postal" -> reject
   //     (belt-and-braces for fields named just "zip" or "postal").
-  const isZipCompound = /zip[\s\-_]?code|postal[\s\-_]?code/i.test(identifier)
-  const isZipShort = maxLength > 0 && maxLength <= 5 && /zip|postal/i.test(identifier)
-  if (isZipCompound || isZipShort) {
+  const isZip = candidates.some(({ value }) =>
+    /zip[\s\-_]?code|postal[\s\-_]?code/i.test(value) ||
+    (maxLength > 0 && maxLength <= 5 && /zip|postal/i.test(value))
+  )
+  if (isZip) {
     cooldown.markRejected(input)
     return {
       detected: false,
@@ -510,12 +541,39 @@ export function detectTier1(
   // Skip excluded patterns (CVV, email, username, etc.)
   // Note: This catches "password" in IDs/names, but context validation
   // will also check labels for multilingual password keywords
-  if (identifier && isExcluded(identifier)) {
+  const excluded = candidates.find(({ value }) => isExcluded(value))
+  if (excluded) {
     cooldown.markRejected(input)
     return {
       detected: false,
       confidence: 0,
-      reason: `Excluded pattern: ${identifier}`,
+      reason: `Excluded pattern: ${excluded.value}`,
+      metadata: { layer: 'attribute' },
+    }
+  }
+
+  const exactMatch = candidates.find(({ value }) => ATTRIBUTE_PATTERNS.exact.test(value))
+  const containsMatch = exactMatch
+    ? undefined
+    : candidates.find(({ raw }) => matchesCodeIdentifier(raw))
+
+  // Autocomplete tokens that name another kind of field (card details,
+  // postal code, birthday, password, phone, street address) rule the
+  // field out before any shape heuristic can fire. The password tokens
+  // are also a common way to switch browser autofill off, so they do not
+  // outweigh an explicit code identifier.
+  const autocompleteTokens = getAutocompleteTokens(input)
+  const autocomplete = getMatchingAutocompleteToken(input, AUTOCOMPLETE_VALUES)
+  const nonCodeToken = autocomplete ? null : getNonCodeAutocompleteToken(autocompleteTokens)
+  if (
+    nonCodeToken &&
+    !((exactMatch || containsMatch) && PASSWORD_AUTOCOMPLETE_TOKENS.includes(nonCodeToken))
+  ) {
+    cooldown.markRejected(input)
+    return {
+      detected: false,
+      confidence: 0,
+      reason: `Non-code autocomplete token: autocomplete="${nonCodeToken}"`,
       metadata: { layer: 'attribute' },
     }
   }
@@ -543,7 +601,6 @@ export function detectTier1(
   // ═══════════════════════════════════════════════════════════════
 
   // Check autocomplete attribute (HTML standard) - highest confidence
-  const autocomplete = getMatchingAutocompleteToken(input, AUTOCOMPLETE_VALUES)
   if (autocomplete) {
     const validation = validateFieldContext(input, cooldown, { extendedNearbyText: true })
     if (!validation.pass) return validation.result
@@ -563,7 +620,7 @@ export function detectTier1(
   }
 
   // Check name/id attributes - exact match (95% confidence)
-  if (identifier && ATTRIBUTE_PATTERNS.exact.test(identifier)) {
+  if (exactMatch) {
     const validation = validateFieldContext(input, cooldown)
     if (!validation.pass) return validation.result
 
@@ -571,18 +628,19 @@ export function detectTier1(
     return {
       detected: true,
       confidence: 0.95,
-      reason: `name/id="${identifier}" (exact match)`,
+      reason: `name/id="${exactMatch.value}" (exact match)`,
       detectedChannels: validation.allChannels ?? ['email'],
       channelEvidence: validation.channelEvidence,
       metadata: {
         layer: 'attribute',
-        matchedAttribute: name ? 'name' : 'id',
+        matchedAttribute: exactMatch.attribute,
       },
     }
   }
 
-  // Check name/id attributes - contains match (90% confidence)
-  if (identifier && ATTRIBUTE_PATTERNS.contains.test(identifier)) {
+  // Check name/id attributes - contains match (90% confidence).
+  // Whole-token matching, see matchesCodeIdentifier.
+  if (containsMatch) {
     const validation = validateFieldContext(input, cooldown)
     if (!validation.pass) return validation.result
 
@@ -590,12 +648,12 @@ export function detectTier1(
     return {
       detected: true,
       confidence: 0.9,
-      reason: `name/id="${identifier}" (contains match)`,
+      reason: `name/id="${containsMatch.value}" (contains match)`,
       detectedChannels: validation.allChannels ?? ['email'],
       channelEvidence: validation.channelEvidence,
       metadata: {
         layer: 'attribute',
-        matchedAttribute: name ? 'name' : 'id',
+        matchedAttribute: containsMatch.attribute,
       },
     }
   }
@@ -606,7 +664,9 @@ export function detectTier1(
     inputmode &&
     NUMERIC_INPUT_MODES.includes(inputmode as any) &&
     maxLength >= TYPICAL_CODE_LENGTHS.min &&
-    maxLength <= TYPICAL_CODE_LENGTHS.max
+    maxLength <= TYPICAL_CODE_LENGTHS.max &&
+    // MM/YY style masks are card expiry / birthday fields
+    !DATE_MASK_PLACEHOLDER.test(input.placeholder || '')
   ) {
     const validation = validateFieldContext(input, cooldown)
     if (!validation.pass) return validation.result

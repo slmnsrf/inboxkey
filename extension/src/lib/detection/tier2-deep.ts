@@ -30,6 +30,7 @@ import {
   getPlaceholderMatchStrength,
   getCodeLengthRangeFromPattern,
   isRelevantInputType,
+  NUMERIC_INPUT_MODES,
   TYPICAL_CODE_LENGTHS,
 } from './patterns'
 
@@ -90,9 +91,22 @@ const HIGH_CONFIDENCE_KEYWORDS_NONLATIN = new RegExp(
  * P2: Negative signal keywords for score penalty
  *
  * When nearby text contains these keywords, block all nearby text scoring (0 points).
- * Prevents false positives on password/email fields with "code" in nearby text.
+ * Prevents false positives on password/username fields with "code" in nearby text,
+ * and on the "Security code" field of a payment card form.
+ *
+ * "email address" is deliberately absent: "we sent a code to your email
+ * address" is the most common wording around a real code field.
  */
-const NEGATIVE_SIGNALS = /\b(password|email.?address|username|phone.?number)\b/i
+const NEGATIVE_SIGNALS = /\b(password|username|phone.?number|card.?number|cvv|cvc|expiry.?date|expiration.?date)\b/i
+
+/**
+ * Sibling text longer than the per-chunk limit is cut to the limit
+ * instead of being dropped, but only this close to the field (its own
+ * siblings, its parent's and its grandparent's). Long instruction
+ * paragraphs live there; further up, a long chunk is a whole page
+ * section and its opening words are unrelated navigation or marketing.
+ */
+const TRUNCATE_LONG_TEXT_LEVELS = 3
 
 /**
  * Tier-2 split-bonus suppression check.
@@ -206,9 +220,12 @@ export function analyzeFormContext(input: HTMLInputElement): FormContext {
     formAction: '',
   }
 
-  // Get form action if available
-  if (form?.action) {
-    context.formAction = form.action.toLowerCase()
+  // Get form action if available. Read the attribute, not `form.action`:
+  // a control named "action" inside the form shadows that property with
+  // the element itself.
+  const action = form?.getAttribute('action')
+  if (action) {
+    context.formAction = action.toLowerCase()
   }
 
   // Determine search scope (form or parent containers)
@@ -491,6 +508,19 @@ function getLabelText(input: HTMLInputElement): string {
     labels.push(ancestorContext)
   }
 
+  // Unassociated <label> placed directly before the field
+  // (<label>Verification code</label><input>): no `for`, not wrapping
+  // a control of its own.
+  const previous = input.previousElementSibling
+  if (
+    previous?.tagName === 'LABEL' &&
+    !previous.hasAttribute('for') &&
+    !previous.querySelector('input, select, textarea')
+  ) {
+    const text = previous.textContent?.trim()
+    if (text) labels.push(text)
+  }
+
   return labels.join(' ')
 }
 
@@ -556,6 +586,17 @@ function getNearbyText(input: HTMLInputElement, isSplitInput: boolean = false): 
   let levels = 0
   let cumulativeLength = 0
 
+  const pushChunk = (text: string | undefined): void => {
+    if (!text) return
+    let chunk = text
+    if (chunk.length >= maxLength) {
+      if (levels >= TRUNCATE_LONG_TEXT_LEVELS) return
+      chunk = chunk.slice(0, maxLength)
+    }
+    texts.push(chunk)
+    cumulativeLength += chunk.length
+  }
+
   while (element && levels < maxLevels) {
     // Get all text from siblings
     if (element.parentElement) {
@@ -564,27 +605,20 @@ function getNearbyText(input: HTMLInputElement, isSplitInput: boolean = false): 
         .map(node => node.textContent?.trim() || '')
         .filter(Boolean)
         .join(' ')
-      if (directText && directText.length < maxLength) {
-        texts.push(directText)
-        cumulativeLength += directText.length
-      }
+      pushChunk(directText)
 
-      const siblings = Array.from(element.parentElement.children)
+      const siblings: Element[] = Array.from(element.parentElement.children)
       for (const sibling of siblings) {
         if (sibling === element || !(sibling instanceof HTMLElement)) continue
         if (SCAN_BLOCKED_TAGS.has(sibling.tagName)) continue
         if (sibling.getAttribute('role') === 'navigation') continue
-        const text = sibling.textContent?.trim()
-        if (text && text.length > 0 && text.length < maxLength) {
-          texts.push(text)
-          cumulativeLength += text.length
-        }
+        pushChunk(sibling.textContent?.trim())
       }
     }
 
     if (cumulativeLength >= SCAN_CUMULATIVE_CAP) break
 
-    const next = element.parentElement
+    const next: HTMLElement | null = element.parentElement
     if (!next) break
 
     // Stop at form/dialog/main boundaries — text outside these is
@@ -747,6 +781,27 @@ export function detectTier2(
     }
   }
 
+  // Field shape: a code-length maxlength and a numeric keyboard are
+  // weak on their own but lift a labelled field over the threshold
+  // ("Verification code" label 35 + nearby 20 + maxlength 15 = 70).
+  if (
+    input.maxLength >= TYPICAL_CODE_LENGTHS.min &&
+    input.maxLength <= TYPICAL_CODE_LENGTHS.max
+  ) {
+    score += 15
+    scoreBreakdown.push('maxlength:15')
+  }
+
+  const inputMode = input.getAttribute('inputmode')?.toLowerCase() || ''
+  if (
+    (NUMERIC_INPUT_MODES as readonly string[]).includes(inputMode) ||
+    input.type === 'tel' ||
+    input.type === 'number'
+  ) {
+    score += 10
+    scoreBreakdown.push('numeric:10')
+  }
+
   // Check if score meets threshold
   const THRESHOLD = 70
   if (score < THRESHOLD) {
@@ -870,12 +925,19 @@ export function detectTier2(
   // ═══════════════════════════════════════════════════════════════
   // Layer 4: Context Validation (Negative Keywords)
   // ═══════════════════════════════════════════════════════════════
-  const contextResult = validateContext({
-    label: labelText,
-    placeholder,
-    ariaLabel: input.getAttribute('aria-label') || '',
-    nearbyText,
-  })
+  // A split-input group is strong structural evidence and its nearby
+  // scan reaches up to eight levels, far enough to pick up a "Sign in"
+  // page heading. Login wording is therefore only checked against the
+  // group's own labels there, as in Tier 1.
+  const contextResult = validateContext(
+    {
+      label: labelText,
+      placeholder,
+      ariaLabel: input.getAttribute('aria-label') || '',
+      nearbyText,
+    },
+    isSplitInput ? { ambientLoginNegatives: 'exclude' } : undefined
+  )
 
   if (!contextResult.pass) {
     cooldown.markRejected(input)

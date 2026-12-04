@@ -221,6 +221,18 @@ function tier2ToDetectionResult(
 // ═══════════════════════════════════════════════════════════════
 
 /**
+ * Inline `width` / `height` of exactly zero. Anchored to the start of a
+ * declaration so `border-width:0`, `min-height:0` and `line-height:0.9`
+ * do not count as a collapsed field.
+ */
+const ZERO_SIZE_INLINE_STYLE =
+  /(?:^|;)\s*(?:width|height)\s*:\s*0(?:\.0+)?(?:px|em|rem|%|pt|vw|vh)?\s*(?:!important\s*)?(?:;|$)/i
+
+function hasZeroSizeInlineStyle(inlineStyle: string): boolean {
+  return ZERO_SIZE_INLINE_STYLE.test(inlineStyle)
+}
+
+/**
  * Get all potentially relevant input fields
  *
  * Filters out hidden, disabled, and zero-size fields.
@@ -258,7 +270,7 @@ function getInputFields(strictVisibility = true): HTMLInputElement[] {
 
     // Check for zero-size via inline styles (works in test env)
     const inlineStyle = input.getAttribute('style') || ''
-    if (/width\s*:\s*0|height\s*:\s*0/.test(inlineStyle)) {
+    if (hasZeroSizeInlineStyle(inlineStyle)) {
       return false
     }
 
@@ -302,8 +314,15 @@ function getInputFields(strictVisibility = true): HTMLInputElement[] {
 
 /**
  * Find input fields within shadow DOM recursively
+ *
+ * @param root - Where to start
+ * @param onShadowRoot - Called for every open shadow root met on the way,
+ *   so a caller that walks the tree anyway can also learn where they are
  */
-function findInputsInShadowDOM(root: Document | ShadowRoot | Element): HTMLInputElement[] {
+function findInputsInShadowDOM(
+  root: Document | ShadowRoot | Element,
+  onShadowRoot?: (shadowRoot: ShadowRoot) => void
+): HTMLInputElement[] {
   const inputs: HTMLInputElement[] = []
 
   // Get regular input fields
@@ -311,7 +330,8 @@ function findInputsInShadowDOM(root: Document | ShadowRoot | Element): HTMLInput
   inputs.push(...Array.from(regularInputs))
 
   if (root instanceof Element && root.shadowRoot) {
-    inputs.push(...findInputsInShadowDOM(root.shadowRoot))
+    onShadowRoot?.(root.shadowRoot)
+    inputs.push(...findInputsInShadowDOM(root.shadowRoot, onShadowRoot))
   }
 
   // Traverse shadow roots recursively
@@ -319,7 +339,8 @@ function findInputsInShadowDOM(root: Document | ShadowRoot | Element): HTMLInput
   for (const element of allElements) {
     // Check if element has shadow root (open shadow DOM)
     if (element.shadowRoot) {
-      const shadowInputs = findInputsInShadowDOM(element.shadowRoot)
+      onShadowRoot?.(element.shadowRoot)
+      const shadowInputs = findInputsInShadowDOM(element.shadowRoot, onShadowRoot)
       inputs.push(...shadowInputs)
     }
   }
@@ -330,8 +351,11 @@ function findInputsInShadowDOM(root: Document | ShadowRoot | Element): HTMLInput
 /**
  * Get all input fields including shadow DOM
  */
-function getAllInputFields(strictVisibility = true): HTMLInputElement[] {
-  const inputs = findInputsInShadowDOM(document)
+function getAllInputFields(
+  strictVisibility = true,
+  onShadowRoot?: (shadowRoot: ShadowRoot) => void
+): HTMLInputElement[] {
+  const inputs = findInputsInShadowDOM(document, onShadowRoot)
 
   const visibleCandidates = inputs.filter(input => {
     // Must not be disabled
@@ -363,7 +387,7 @@ function getAllInputFields(strictVisibility = true): HTMLInputElement[] {
 
       // Check for zero-size via inline styles
       const inlineStyle = input.getAttribute('style') || ''
-      if (/width\s*:\s*0|height\s*:\s*0/.test(inlineStyle)) {
+      if (hasZeroSizeInlineStyle(inlineStyle)) {
         return false
       }
 
@@ -566,6 +590,56 @@ const TIER1_DEFINITIVE_REJECTIONS = new Set<string>([
 // ═══════════════════════════════════════════════════════════════
 
 /**
+ * Attributes whose change can turn an input, or a container around it,
+ * into a code field: Tier 1 / Tier 2 inputs (type, autocomplete, name,
+ * id, maxlength, inputmode, placeholder, pattern), visibility toggles
+ * (class, style, hidden, disabled, readonly) and accessible labelling.
+ * SPAs commonly reveal or relabel an existing input through class
+ * swaps or a late-applied placeholder.
+ */
+const OBSERVED_ATTRIBUTES = [
+  'type',
+  'autocomplete',
+  'name',
+  'id',
+  'maxlength',
+  'inputmode',
+  'placeholder',
+  'pattern',
+  'class',
+  'style',
+  'disabled',
+  'readonly',
+  'hidden',
+  'aria-label',
+  'aria-labelledby',
+  'aria-describedby',
+]
+
+const OBSERVER_OPTIONS: MutationObserverInit = {
+  childList: true,
+  subtree: true,
+  attributes: true,
+  attributeFilter: OBSERVED_ATTRIBUTES,
+}
+
+/** Trailing debounce: wait for a burst of mutations to settle. */
+const MUTATION_DEBOUNCE_MS = 100
+
+/**
+ * Upper bound for the debounce. A page that mutates continuously
+ * (tickers, animations, typing indicators) would otherwise postpone
+ * the scan forever.
+ */
+const MUTATION_MAX_WAIT_MS = 500
+
+/**
+ * Cap on separately observed shadow roots. Component-heavy pages can
+ * hold thousands; a code field lives in one of the first few.
+ */
+const MAX_OBSERVED_SHADOW_ROOTS = 200
+
+/**
  * Production-ready field detector with dynamic detection
  *
  * NEW IMPLEMENTATION (Phase 3, Task 6):
@@ -582,11 +656,36 @@ export class FieldDetector {
   private observer: MutationObserver | null = null
   private detectedFields: WeakSet<HTMLInputElement> = new WeakSet()
   private debounceTimer: number | null = null
+  /** When the current debounce run started (for the maximum wait). */
+  private debounceStartedAt: number | null = null
   private pendingMutations: Set<HTMLInputElement> = new Set()
+  /**
+   * Non-input elements whose attributes changed since the last flush.
+   * A Set, so a container mutated many times is resolved once.
+   */
+  private pendingContainers: Set<HTMLElement> = new Set()
+  /** Open shadow roots found so far; each needs its own observation. */
+  private shadowRoots: Set<ShadowRoot> = new Set()
+  /** True once a full-document walk has reported the existing shadow roots. */
+  private shadowRootsDiscovered = false
   private callback: ((field: HTMLInputElement, result: DetectionResult) => void) | null = null
   private cooldown: CooldownRegistry
   private readonly handleRescanEvent = (): void => {
     this.queueAllInputsForRescan()
+  }
+  private readonly trackShadowRoot = (shadowRoot: ShadowRoot): void => {
+    if (this.shadowRoots.has(shadowRoot)) return
+    if (this.shadowRoots.size >= MAX_OBSERVED_SHADOW_ROOTS) {
+      // Make room by dropping roots whose host has left the document.
+      for (const known of this.shadowRoots) {
+        if (!known.host.isConnected) this.shadowRoots.delete(known)
+      }
+      if (this.shadowRoots.size >= MAX_OBSERVED_SHADOW_ROOTS) return
+    }
+    this.shadowRoots.add(shadowRoot)
+    // Mutations inside a shadow tree are not reported to an observer
+    // on the document; the root has to be observed itself.
+    this.observer?.observe(shadowRoot, OBSERVER_OPTIONS)
   }
 
   constructor() {
@@ -627,12 +726,18 @@ export class FieldDetector {
    * The cooldown registry is only used in the MutationObserver path
    * to prevent duplicate callbacks for dynamically added fields.
    *
+   * Only the top result is remembered as handled, together with the
+   * other cells when it belongs to a split-input group: callers act on
+   * the first result only, so the remaining results must stay
+   * detectable through the observer and rescan paths.
+   *
    * @param options - Detection options
    * @returns Array of detection results
    */
   detectExisting(options?: { strictVisibility?: boolean }): DetectionResult[] {
     const strictVisibility = options?.strictVisibility ?? true
-    const inputs = getAllInputFields(strictVisibility)
+    const inputs = getAllInputFields(strictVisibility, this.trackShadowRoot)
+    this.shadowRootsDiscovered = true
 
     if (inputs.length === 0) {
       return []
@@ -653,24 +758,30 @@ export class FieldDetector {
     // already ruled out.
     const tier1Rejected = new Set<HTMLInputElement>()
 
+    // Fields whose detection threw. One unexpected DOM state must not
+    // abort the scan of every other field on the page.
+    const failed = new Set<HTMLInputElement>()
+
     // Try Tier 1 first
     for (const input of inputs) {
-      const startTime = performance.now()
-      const tier1Result = detectTier1(input, scanCooldown)
+      try {
+        const startTime = performance.now()
+        const tier1Result = detectTier1(input, scanCooldown)
 
-      if (tier1Result.detected) {
-        const executionTime = performance.now() - startTime
-        const result = tier1ToDetectionResult(input, tier1Result, executionTime)
-        results.push(result)
-        this.detectedFields.add(input)
-        continue
-      }
+        if (tier1Result.detected) {
+          const executionTime = performance.now() - startTime
+          results.push(tier1ToDetectionResult(input, tier1Result, executionTime))
+          continue
+        }
 
-      if (
-        tier1Result.metadata?.layer &&
-        TIER1_DEFINITIVE_REJECTIONS.has(tier1Result.metadata.layer)
-      ) {
-        tier1Rejected.add(input)
+        if (
+          tier1Result.metadata?.layer &&
+          TIER1_DEFINITIVE_REJECTIONS.has(tier1Result.metadata.layer)
+        ) {
+          tier1Rejected.add(input)
+        }
+      } catch {
+        failed.add(input)
       }
     }
 
@@ -679,26 +790,45 @@ export class FieldDetector {
     for (const input of inputs) {
       if (tier1MatchedFields.has(input)) continue
       if (tier1Rejected.has(input)) continue
+      if (failed.has(input)) continue
 
-      const startTime = performance.now()
-      const tier2Result = detectTier2(input, scanCooldown)
+      try {
+        const startTime = performance.now()
+        const tier2Result = detectTier2(input, scanCooldown)
 
-      if (tier2Result.detected) {
-        const executionTime = performance.now() - startTime
-        const result = tier2ToDetectionResult(input, tier2Result, executionTime)
-        results.push(result)
-        this.detectedFields.add(input)
+        if (tier2Result.detected) {
+          const executionTime = performance.now() - startTime
+          results.push(tier2ToDetectionResult(input, tier2Result, executionTime))
+        }
+      } catch {
+        // Skip this field, keep scanning the rest.
       }
     }
 
     // Sort by confidence first, then tier.
     results.sort((a, b) => b.confidence - a.confidence || a.tier - b.tier)
 
+    const top = results[0]
+    if (top) {
+      let handled: HTMLInputElement[] = [top.field]
+      try {
+        handled = detectSplitInputGroup(top.field)?.inputs ?? handled
+      } catch {
+        // Keep the single field.
+      }
+      for (const field of handled) {
+        this.detectedFields.add(field)
+      }
+    }
+
     return results
   }
 
   /**
    * Start observing for dynamically injected fields
+   *
+   * May be called again after stopObserving(), any number of times
+   * (a page restored from the back/forward cache does exactly that).
    *
    * @param callback - Called when a new verification field is detected
    */
@@ -714,35 +844,20 @@ export class FieldDetector {
       this.handleMutations(mutations)
     })
 
-    this.observer.observe(document.body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: [
-        'type',
-        'autocomplete',
-        'name',
-        'id',
-        'maxlength',
-        'inputmode',
-        // Tier 2 scores against placeholder, pattern, and class-
-        // derived context (tier2-deep.ts:544 + :585), and SPAs
-        // commonly toggle visibility / labeling via class swaps.
-        // A late-applied placeholder ("Enter the verification
-        // code") or a class change that reveals an OTP container
-        // would otherwise miss a rescan.
-        'placeholder',
-        'pattern',
-        'class',
-        'style',
-        'disabled',
-        'readonly',
-        'hidden',
-        'aria-label',
-        'aria-labelledby',
-        'aria-describedby',
-      ],
-    })
+    // Observe the root element rather than <body>: a page that swaps
+    // its whole <body> (full-page navigation libraries) would leave an
+    // observer on the old, detached body watching nothing.
+    this.observer.observe(document.documentElement ?? document, OBSERVER_OPTIONS)
+
+    // Shadow roots already on the page. detectExisting() reports them
+    // while it walks the document; walk once here only if it has not run.
+    if (!this.shadowRootsDiscovered) {
+      findInputsInShadowDOM(document, this.trackShadowRoot)
+      this.shadowRootsDiscovered = true
+    }
+    for (const shadowRoot of this.shadowRoots) {
+      this.observer.observe(shadowRoot, OBSERVER_OPTIONS)
+    }
 
     window.addEventListener('focus', this.handleRescanEvent)
     window.addEventListener('pageshow', this.handleRescanEvent)
@@ -762,12 +877,18 @@ export class FieldDetector {
       clearTimeout(this.debounceTimer)
       this.debounceTimer = null
     }
+    this.debounceStartedAt = null
 
     window.removeEventListener('focus', this.handleRescanEvent)
     window.removeEventListener('pageshow', this.handleRescanEvent)
     document.removeEventListener('visibilitychange', this.handleRescanEvent)
 
     this.pendingMutations.clear()
+    this.pendingContainers.clear()
+    // disconnect() dropped every shadow root observation; the next
+    // startObserving() has to find the roots again.
+    this.shadowRoots.clear()
+    this.shadowRootsDiscovered = false
     this.callback = null
   }
 
@@ -780,10 +901,12 @@ export class FieldDetector {
       return
     }
 
-    // Collect new and newly-revealed input fields
+    // Collect new and newly-revealed input fields. This runs for every
+    // mutation record on every page, so it only queues: no layout reads
+    // and, for attribute changes, no subtree walk.
     for (const mutation of mutations) {
       if (mutation.type === 'attributes') {
-        this.collectInputFromNode(mutation.target)
+        this.collectAttributeTarget(mutation.target)
         continue
       }
 
@@ -792,14 +915,25 @@ export class FieldDetector {
       }
     }
 
-    // Debounce processing
-    if (this.debounceTimer !== null) {
-      clearTimeout(this.debounceTimer)
+    this.scheduleFlush()
+  }
+
+  /**
+   * Queue the target of an attribute change. An input is queued itself.
+   * Any other element is only remembered; whether it contains inputs is
+   * looked up once per flush in resolvePendingContainers().
+   */
+  private collectAttributeTarget(target: Node): void {
+    if (target instanceof HTMLInputElement) {
+      if (!this.detectedFields.has(target)) {
+        this.pendingMutations.add(target)
+      }
+      return
     }
 
-    this.debounceTimer = window.setTimeout(() => {
-      this.processPendingMutations()
-    }, 100) // 100ms debounce window
+    if (target instanceof HTMLElement) {
+      this.pendingContainers.add(target)
+    }
   }
 
   private collectInputFromNode(node: Node): void {
@@ -814,12 +948,93 @@ export class FieldDetector {
       return
     }
 
-    const inputs = findInputsInShadowDOM(node)
+    const inputs = findInputsInShadowDOM(node, this.trackShadowRoot)
     for (const input of inputs) {
       if (!this.detectedFields.has(input)) {
         this.pendingMutations.add(input)
       }
     }
+  }
+
+  /**
+   * Turn the containers whose attributes changed into queued inputs.
+   *
+   * A class / style / hidden change on a container can reveal the
+   * inputs inside it, so those need a fresh look. Most such changes
+   * happen on elements without any input (animations, hover states);
+   * `querySelector` stops at the first input or reports there is none,
+   * and only then is the subtree listed.
+   */
+  private resolvePendingContainers(): void {
+    if (this.pendingContainers.size === 0) {
+      return
+    }
+
+    const containers = Array.from(this.pendingContainers)
+    this.pendingContainers.clear()
+
+    for (const container of containers) {
+      if (!container.isConnected) continue
+
+      // A component that got its shadow root after it was inserted
+      // (late upgrade) announces itself through a host attribute such
+      // as class="hydrated". Walk it once; from then on the root is
+      // observed directly.
+      const ownShadowRoot = container.shadowRoot
+      if (ownShadowRoot && !this.shadowRoots.has(ownShadowRoot)) {
+        for (const input of findInputsInShadowDOM(container, this.trackShadowRoot)) {
+          if (!this.detectedFields.has(input)) {
+            this.pendingMutations.add(input)
+          }
+        }
+      }
+
+      if (container.querySelector('input') !== null) {
+        for (const input of container.querySelectorAll<HTMLInputElement>('input')) {
+          if (!this.detectedFields.has(input)) {
+            this.pendingMutations.add(input)
+          }
+        }
+      }
+
+      // Inputs inside known shadow roots below this container (or in
+      // the container's own shadow root).
+      for (const shadowRoot of this.shadowRoots) {
+        if (!container.contains(shadowRoot.host)) continue
+        for (const input of shadowRoot.querySelectorAll<HTMLInputElement>('input')) {
+          if (!this.detectedFields.has(input)) {
+            this.pendingMutations.add(input)
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * (Re)arm the trailing debounce, never pushing the flush further than
+   * MUTATION_MAX_WAIT_MS past the first queued change.
+   */
+  private scheduleFlush(): void {
+    if (this.pendingMutations.size === 0 && this.pendingContainers.size === 0) {
+      return
+    }
+
+    const now = Date.now()
+    if (this.debounceStartedAt === null) {
+      this.debounceStartedAt = now
+    }
+    const remaining = MUTATION_MAX_WAIT_MS - (now - this.debounceStartedAt)
+    const delay = Math.max(0, Math.min(MUTATION_DEBOUNCE_MS, remaining))
+
+    if (this.debounceTimer !== null) {
+      clearTimeout(this.debounceTimer)
+    }
+
+    this.debounceTimer = window.setTimeout(() => {
+      this.debounceTimer = null
+      this.debounceStartedAt = null
+      this.processPendingMutations()
+    }, delay)
   }
 
   private queueAllInputsForRescan(): void {
@@ -827,30 +1042,23 @@ export class FieldDetector {
       return
     }
 
-    const inputs = getAllInputFields(false)
+    const inputs = getAllInputFields(false, this.trackShadowRoot)
+    this.shadowRootsDiscovered = true
     for (const input of inputs) {
       if (!this.detectedFields.has(input)) {
         this.pendingMutations.add(input)
       }
     }
 
-    if (this.pendingMutations.size === 0) {
-      return
-    }
-
-    if (this.debounceTimer !== null) {
-      clearTimeout(this.debounceTimer)
-    }
-
-    this.debounceTimer = window.setTimeout(() => {
-      this.processPendingMutations()
-    }, 100)
+    this.scheduleFlush()
   }
 
   /**
    * Process accumulated mutations
    */
   private processPendingMutations(): void {
+    this.resolvePendingContainers()
+
     if (this.pendingMutations.size === 0) {
       return
     }
@@ -862,23 +1070,36 @@ export class FieldDetector {
     // <input type="radio">/<input type="checkbox"> nodes can't slip
     // into Tier 1 via the mutation path (see getInputFields).
     //
+    // Order matters for cost: the property checks and the cooldown
+    // lookup come first, so a field that was already handled or was
+    // rejected moments ago never reaches getComputedStyle() or
+    // getBoundingClientRect(). Both tiers start with the same cooldown
+    // check, so skipping here changes no outcome.
+    //
     // The rect check mirrors getInputFields' strict visibility filter.
     // Without it, an input with display:block on itself but display:none
     // on an ancestor (parent/grandparent/modal-hide pattern) reports
-    // computed display:block on itself yet renders as 0×0. IKEA's
+    // computed display:block on itself yet renders as 0x0. IKEA's
     // hidden shadow `<input id="otp-input">` lives inside
     // `<div class="progress-modal hide">` and slipped through here
     // before this check was added, winning Tier 1 against the visible
     // split cells.
     const visibleInputs = inputs.filter(input => {
-      const style = window.getComputedStyle(input)
-      if (style.display === 'none' || style.visibility === 'hidden') return false
-      if (input.type === 'hidden') return false
-      if (input.disabled || input.readOnly || input.hidden) return false
-      if (!isRelevantInputType(input)) return false
-      const rect = input.getBoundingClientRect()
-      if (rect.width === 0 || rect.height === 0) return false
-      return true
+      try {
+        if (this.detectedFields.has(input)) return false
+        if (input.type === 'hidden') return false
+        if (input.disabled || input.readOnly || input.hidden) return false
+        if (!isRelevantInputType(input)) return false
+        if (!input.isConnected) return false
+        if (this.cooldown.isInCooldown(input)) return false
+        const style = window.getComputedStyle(input)
+        if (style.display === 'none' || style.visibility === 'hidden') return false
+        const rect = input.getBoundingClientRect()
+        if (rect.width === 0 || rect.height === 0) return false
+        return true
+      } catch {
+        return false
+      }
     })
 
     if (visibleInputs.length === 0) {
@@ -891,46 +1112,59 @@ export class FieldDetector {
     // split group is already in the DOM. We use the full visible
     // document set as the scope so cells outside `pendingMutations`
     // count as "visible group members."
-    const fullVisible = getAllInputFields(true)
-    const filtered = visibleInputs.filter(
-      i => !isShadowedByVisibleSplitGroup(i, fullVisible)
-    )
+    //
+    // Collecting that set measures every input on the page, so it is
+    // only built when a candidate actually looks suppressed.
+    let filtered = visibleInputs
+    if (visibleInputs.some(i => isPotentiallyShadowed(i))) {
+      const fullVisible = getAllInputFields(true, this.trackShadowRoot)
+      filtered = visibleInputs.filter(
+        i => !isShadowedByVisibleSplitGroup(i, fullVisible)
+      )
+    }
 
     if (filtered.length === 0) {
       return
     }
 
-    // Try to detect verification fields
+    // Try to detect verification fields. A field that throws, or a
+    // listener that throws, must not stop the fields queued after it.
     for (const input of filtered) {
-      const startTime = performance.now()
-
-      // Try Tier 1 first
-      const tier1Result = detectTier1(input, this.cooldown)
-
-      if (tier1Result.detected) {
-        const result = tier1ToDetectionResult(input, tier1Result, performance.now() - startTime)
-        this.detectedFields.add(input)
-        this.callback?.(input, result)
-        continue
+      try {
+        this.detectPendingInput(input)
+      } catch {
+        // Skip this field, keep going.
       }
+    }
+  }
 
-      // Try Tier 2 if Tier 1 didn't reject definitively
-      const shouldTryTier2 = (
-        tier1Result.metadata?.layer !== 'attribute' &&
-        tier1Result.metadata?.layer !== 'context' &&
-        tier1Result.metadata?.layer !== 'signal-classifier-tier1' &&
-        tier1Result.metadata?.layer !== 'url-pattern'
-      )
+  /**
+   * Run one queued input through Tier 1 -> Tier 2 and report a match.
+   */
+  private detectPendingInput(input: HTMLInputElement): void {
+    const startTime = performance.now()
 
-      if (shouldTryTier2) {
-        const tier2Result = detectTier2(input, this.cooldown)
+    // Try Tier 1 first
+    const tier1Result = detectTier1(input, this.cooldown)
 
-        if (tier2Result.detected) {
-          const result = tier2ToDetectionResult(input, tier2Result, performance.now() - startTime)
-          this.detectedFields.add(input)
-          this.callback?.(input, result)
-        }
-      }
+    if (tier1Result.detected) {
+      const result = tier1ToDetectionResult(input, tier1Result, performance.now() - startTime)
+      this.detectedFields.add(input)
+      this.callback?.(input, result)
+      return
+    }
+
+    // Try Tier 2 if Tier 1 didn't reject definitively
+    if (tier1Result.metadata?.layer && TIER1_DEFINITIVE_REJECTIONS.has(tier1Result.metadata.layer)) {
+      return
+    }
+
+    const tier2Result = detectTier2(input, this.cooldown)
+
+    if (tier2Result.detected) {
+      const result = tier2ToDetectionResult(input, tier2Result, performance.now() - startTime)
+      this.detectedFields.add(input)
+      this.callback?.(input, result)
     }
   }
 

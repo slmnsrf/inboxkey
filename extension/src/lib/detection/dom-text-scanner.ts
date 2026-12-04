@@ -24,7 +24,10 @@ const EXCLUDED_TAGS = new Set([
 const EXCLUDED_ROLES = new Set(['navigation', 'banner', 'contentinfo'])
 
 /**
- * Get text content from container, excluding footer/nav/header zones.
+ * Get text content from container, excluding footer/nav/header zones
+ * and subtrees hidden with the `hidden` attribute or aria-hidden="true"
+ * (closed dialogs, collapsed panels, off-screen templates). The
+ * container itself is always scanned: the caller chose it.
  */
 export function getFilteredText(container: HTMLElement): string {
   const parts: string[] = []
@@ -35,6 +38,12 @@ export function getFilteredText(container: HTMLElement): string {
       if (EXCLUDED_TAGS.has(el.tagName)) return
       const role = el.getAttribute('role')
       if (role && EXCLUDED_ROLES.has(role)) return
+      if (
+        el !== container &&
+        (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true')
+      ) {
+        return
+      }
     }
 
     if (node.nodeType === Node.TEXT_NODE) {

@@ -46,7 +46,10 @@ const CATEGORY_PATTERNS: Record<string, RegExp[]> = {
   ],
 
   address: [
-    /\b(?:zip[\s\-_]?code|postal[\s\-_]?code|postcode|PLZ|CEP)\b/i,
+    /\b(?:zip[\s\-_]?code|postal[\s\-_]?code|postcode)\b/i,
+    // Acronyms match in upper case only: lowercase "cep" is Turkish for
+    // "mobile" (cep telefonu) and "plz" is chat shorthand for "please".
+    /\b(?:PLZ|CEP)\b/,
     /\b(?:shipping[\s\-_]?address|billing[\s\-_]?address|mailing[\s\-_]?address)\b/i,
     /\b(?:street[\s\-_]?address|house[\s\-_]?number|apartment|suite)\b/i,
     // German (no \b — ß is non-ASCII)
@@ -120,15 +123,21 @@ const CATEGORY_PATTERNS: Record<string, RegExp[]> = {
 
   government: [
     /\b(?:tax[\s\-_]?(?:id|number|code)|national[\s\-_]?(?:id|identification)[\s\-_]?(?:number)?)\b/i,
-    /\b(?:social[\s\-_]?security|SSN|EIN|TIN|NIF|CURP)\b/i,
+    /\bsocial[\s\-_]?security\b/i,
+    // Acronyms match in upper case only: "ein" is a German article and
+    // verb particle ("Geben Sie den Code ein"), "tin" an English noun.
+    /\b(?:SSN|EIN|TIN|NIF|CURP)\b/,
     // German
     /\b(?:Steuernummer|Steuer[\s\-_]?ID|Personalausweis)\b/i,
     // Turkish (no \b — ı is non-ASCII)
     /(?:vergi[\s\-_]?(?:numaras(?:ı|i)|kimlik)|TC[\s\-_]?kimlik[\s\-_]?(?:no|numaras(?:ı|i))?)/i,
     // French (no \b — é is non-ASCII)
     /(?:num(?:é|e)ro[\s\-_]?fiscal|carte[\s\-_]?d'identit(?:é|e))/i,
-    // Spanish (no \b for número — ú/ó are non-ASCII, but DNI/NIE need \b to avoid substring matches)
-    /(?:n(?:ú|u)mero[\s\-_]?(?:de[\s\-_]?)?(?:identificaci(?:ó|o)n|fiscal)|\bDNI\b|\bNIE\b)/i,
+    // Spanish (no \b for número: ú/ó are non-ASCII)
+    /n(?:ú|u)mero[\s\-_]?(?:de[\s\-_]?)?(?:identificaci(?:ó|o)n|fiscal)/i,
+    // Acronyms match in upper case only: "nie" is Polish for "no"
+    // ("Nie otrzymałeś kodu?").
+    /\b(?:DNI|NIE)\b/,
   ],
 
   account_setup: [

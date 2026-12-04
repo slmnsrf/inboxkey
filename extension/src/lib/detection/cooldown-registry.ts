@@ -12,6 +12,10 @@
  * - Dual cooldown durations:
  *   - Rejected: 60s (never retry password fields)
  *   - Detected: 30s (allow re-detection after session)
+ * - A rejection is tied to what the field looked like when it was
+ *   rejected (name, id, type, autocomplete, placeholder, page URL).
+ *   Single-page apps reuse one input node across steps; once any of
+ *   those change, the old verdict no longer describes the field.
  */
 
 /**
@@ -24,6 +28,8 @@ interface CooldownEntry {
   expiresAt: number;
   /** Reason for cooldown */
   reason: 'rejected' | 'detected';
+  /** Field signature at rejection time (rejected entries only) */
+  signature?: string;
 }
 
 /**
@@ -119,6 +125,33 @@ function generateFieldKey(field: HTMLInputElement): string {
 }
 
 /**
+ * Describe the field as the detector sees it: the attributes Tier 1
+ * decides on plus the page URL (setup-page rejection depends on it).
+ *
+ * @param field - Input field to describe
+ * @returns Signature string, compared for equality only
+ */
+function generateFieldSignature(field: HTMLInputElement): string {
+  let href = '';
+  try {
+    href = window.location.href;
+  } catch {
+    // No location available (detached document); attributes still count.
+  }
+
+  return [
+    field.getAttribute('name'),
+    field.getAttribute('id'),
+    field.getAttribute('type'),
+    field.getAttribute('autocomplete'),
+    field.getAttribute('placeholder'),
+    href,
+  ]
+    .map((part) => part ?? '')
+    .join('|');
+}
+
+/**
  * Create a new cooldown registry instance
  *
  * Implementation uses dual storage:
@@ -140,10 +173,17 @@ export function createCooldownRegistry(): CooldownRegistry {
   const now = () => Date.now();
 
   /**
-   * Check if entry is still valid (not expired)
+   * Check if entry is still valid for this field: not expired and, for
+   * a rejection, the field still looks the way it did when rejected.
    */
-  const isValid = (entry: CooldownEntry): boolean => {
-    return entry.expiresAt > now();
+  const isValid = (entry: CooldownEntry, field: HTMLInputElement): boolean => {
+    if (entry.expiresAt <= now()) {
+      return false;
+    }
+    if (entry.signature !== undefined) {
+      return entry.signature === generateFieldSignature(field);
+    }
+    return true;
   };
 
   /**
@@ -161,7 +201,7 @@ export function createCooldownRegistry(): CooldownRegistry {
     isInCooldown(field: HTMLInputElement): boolean {
       // Fast path: check WeakMap first
       const weakEntry = weakCache.get(field);
-      if (weakEntry && isValid(weakEntry)) {
+      if (weakEntry && isValid(weakEntry, field)) {
         return true;
       }
 
@@ -174,13 +214,13 @@ export function createCooldownRegistry(): CooldownRegistry {
       }
 
       // Check if still valid
-      if (isValid(persistentEntry)) {
+      if (isValid(persistentEntry, field)) {
         // Restore to WeakMap for future fast lookups
         weakCache.set(field, persistentEntry);
         return true;
       }
 
-      // Expired - clean up
+      // Expired or describing a different field - clean up
       persistentCache.delete(fieldKey);
       return false;
     },
@@ -191,6 +231,7 @@ export function createCooldownRegistry(): CooldownRegistry {
         fieldKey,
         expiresAt: now() + COOLDOWN_DURATIONS.rejected,
         reason: 'rejected',
+        signature: generateFieldSignature(field),
       };
       storeEntry(field, entry);
     },
