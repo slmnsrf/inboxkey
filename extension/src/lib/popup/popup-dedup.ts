@@ -184,6 +184,11 @@ export function dedupeByKey(items: PopupItem[]): PopupItem[] {
       if (item.openedAt && (!newest.openedAt || item.openedAt < newest.openedAt)) {
         newest.openedAt = item.openedAt
       }
+      // An item the user already saw stays seen when it is added again,
+      // so it does not count towards the unread badge a second time.
+      if (item.seenAt && (!newest.seenAt || item.seenAt < newest.seenAt)) {
+        newest.seenAt = item.seenAt
+      }
     }
 
     deduplicated.push(newest)

@@ -28,6 +28,7 @@ vi.mock('@/lib/popup/popup-config', () => ({
 import { EmailPollingService } from '../../src/lib/services/email-polling-service'
 import type { ProviderAdapter } from '../../src/lib/services/email-polling-service'
 import { SeenMessageStore } from '../../src/lib/services/seen-message-store'
+import { extractFromEmail } from '@inboxkey/extraction-core'
 
 describe('mailboxId propagation', () => {
   it('should skip adapters without mailboxId and log warning', async () => {
@@ -200,5 +201,113 @@ describe('duplicate suppression persistence', () => {
     const { candidates: candidates2 } = await service2.pollOnce()
     // Message was already seen - must not appear again
     expect(candidates2.length).toBe(0)
+  })
+})
+
+describe('code and link on the same record', () => {
+  const makeAdapter = (id: string): ProviderAdapter => ({
+    id: 'imap-bridge',
+    mailboxId: 'mbx-both',
+    listRecent: vi.fn().mockResolvedValue([{
+      id,
+      provider: 'imap-bridge',
+      mailboxId: 'mbx-both',
+      subject: 'Sign in to Acme',
+      from: 'noreply@example.com',
+      receivedEpochMs: Date.now(),
+      text: 'Use the button or enter the code.',
+    }]),
+  })
+
+  it('keeps the code when the link scores higher', async () => {
+    vi.mocked(extractFromEmail).mockReturnValueOnce({
+      otps: [{ code: '482913', confidence: 0.8, charset: 'digits' }],
+      links: [{ href: 'https://app.example.com/auth?token=abc', domain: 'app.example.com', score: 0.95, reasons: [] }],
+    } as any)
+
+    const service = new EmailPollingService([makeAdapter('msg-both-1')])
+    const { candidates } = await service.pollOnce()
+
+    expect(candidates).toHaveLength(1)
+    expect(candidates[0].code).toEqual({ value: '482913', kind: 'digits', score: 0.8 })
+    expect(candidates[0].link).toEqual({
+      href: 'https://app.example.com/auth?token=abc',
+      domain: 'app.example.com',
+      score: 0.95,
+    })
+    expect(candidates[0].score).toBe(0.95)
+  })
+
+  it('keeps the link when the code scores higher', async () => {
+    vi.mocked(extractFromEmail).mockReturnValueOnce({
+      otps: [{ code: '482913', confidence: 0.95, charset: 'digits' }],
+      links: [{ href: 'https://app.example.com/auth?token=abc', domain: 'app.example.com', score: 0.7, reasons: [] }],
+    } as any)
+
+    const service = new EmailPollingService([makeAdapter('msg-both-2')])
+    const { candidates } = await service.pollOnce()
+
+    expect(candidates[0].code?.value).toBe('482913')
+    expect(candidates[0].link?.href).toBe('https://app.example.com/auth?token=abc')
+  })
+
+  it('omits the side that is below the minimum score', async () => {
+    vi.mocked(extractFromEmail).mockReturnValueOnce({
+      otps: [{ code: '482913', confidence: 0.3, charset: 'digits' }],
+      links: [{ href: 'https://app.example.com/auth?token=abc', domain: 'app.example.com', score: 0.9, reasons: [] }],
+    } as any)
+
+    const linkOnly = await new EmailPollingService([makeAdapter('msg-both-3')]).pollOnce()
+    expect(linkOnly.candidates[0].code).toBeUndefined()
+    expect(linkOnly.candidates[0].link?.score).toBe(0.9)
+
+    vi.mocked(extractFromEmail).mockReturnValueOnce({
+      otps: [{ code: '482913', confidence: 0.9, charset: 'digits' }],
+      links: [{ href: 'https://app.example.com/auth?token=abc', domain: 'app.example.com', score: 0.2, reasons: [] }],
+    } as any)
+
+    const codeOnly = await new EmailPollingService([makeAdapter('msg-both-4')]).pollOnce()
+    expect(codeOnly.candidates[0].code?.value).toBe('482913')
+    expect(codeOnly.candidates[0].link).toBeUndefined()
+  })
+})
+
+describe('caller-supplied seen store', () => {
+  it('accepts any store with the hasSeen/add shape and keeps scopes independent', async () => {
+    const email = {
+      id: 'msg-scope-1',
+      provider: 'imap-bridge' as const,
+      mailboxId: 'mbx-1',
+      subject: 'Your code is 555666',
+      from: 'noreply@example.com',
+      receivedEpochMs: Date.now(),
+      text: 'Your verification code is 555666',
+    }
+    const adapter: ProviderAdapter = {
+      id: 'imap-bridge',
+      mailboxId: 'mbx-1',
+      listRecent: vi.fn().mockResolvedValue([email]),
+    }
+    const makeScope = () => {
+      const seen = new Set<string>()
+      return {
+        hasSeen: async (key: string) => seen.has(key),
+        add: async (key: string) => { seen.add(key) },
+      }
+    }
+    const scopeA = makeScope()
+    const scopeB = makeScope()
+
+    const first = await new EmailPollingService([adapter], scopeA).pollOnce()
+    expect(first.candidates).toHaveLength(1)
+
+    // Same scope: the message is not extracted twice.
+    const again = await new EmailPollingService([adapter], scopeA).pollOnce()
+    expect(again.candidates).toHaveLength(0)
+
+    // A different scope has not seen it and still receives the candidate.
+    const other = await new EmailPollingService([adapter], scopeB).pollOnce()
+    expect(other.candidates).toHaveLength(1)
+    expect(other.candidates[0].code?.value).toBe('555666')
   })
 })

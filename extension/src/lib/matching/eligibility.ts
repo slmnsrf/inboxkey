@@ -59,9 +59,18 @@ function looksLikeLegacyGoogleMessagesCode(
 
 /**
  * Decides whether a post-session-arrival candidate is eligible to enter
- * the matcher. Email candidates use domain affinity. Google Messages
- * candidates use SMS-session provenance instead because branded SMS
- * senders are often short codes or labels, not domains.
+ * the matcher. Google Messages candidates use SMS-session provenance
+ * because branded SMS senders are often short codes or labels, not
+ * domains.
+ *
+ * Email candidates are eligible only on a strict sender match: the
+ * sender's registrable domain equals the page's, or the two are an
+ * audited alias pair. Token overlap with the sender domain or the
+ * subject is a ranking signal for the popup; it is never enough to send
+ * a code to the page, because a look-alike page (evil-github.com) or a
+ * generic subject ("Your login code") would satisfy it. A candidate
+ * without a sender domain is not eligible, and the domain of a link in
+ * the same email (`siteMatch`) is not accepted as a substitute.
  */
 export function isNewArrivalCandidateEligibleForAutofill(
   input: NewArrivalCandidateEligibilityInput,
@@ -94,14 +103,7 @@ export function isNewArrivalCandidateEligibleForAutofill(
     return true
   }
 
-  const senderETLDForAffinity =
-    input.senderETLD || extractETLD(input.siteMatch || '')
-  const affinity = domainAffinity(
-    input.siteETLD,
-    senderETLDForAffinity,
-    input.source,
-  )
-  return affinity >= 0.6
+  return isStrictDomainMatch(input.siteETLD, input.senderETLD)
 }
 
 /**

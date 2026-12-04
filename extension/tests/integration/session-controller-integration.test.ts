@@ -189,6 +189,74 @@ describe("SessionController Integration", () => {
       expect(result.status).toBe("timedout")
     })
 
+    it("runs the poll of an alarm that woke the worker before sessions were restored", async () => {
+      const onCompleted = vi.fn()
+      const now = Date.now()
+
+      // A session that completed its first poll; the second and last one
+      // is due now, and its alarm is what starts the worker.
+      const sessionId = "woken-by-alarm"
+      await chrome.storage.session.set({
+        "inboxkey.sessions": {
+          [sessionId]: {
+            id: sessionId,
+            tabId: 1,
+            url: "https://example.com",
+            siteETLD: "example.com",
+            expected: {},
+            sessionStart: now - 5000,
+            detectedChannels: ["email"],
+            effectiveTimeout: 5,
+            startedAt: now - 5000,
+            status: "active",
+            pollSchedule: [now - 5000, now],
+            pollsCompleted: [0],
+            lastUpdated: now - 5000,
+          },
+        },
+      })
+
+      const addListener = chrome.alarms.onAlarm.addListener as unknown as ReturnType<typeof vi.fn>
+      addListener.mockClear()
+
+      const controller = createController({ onSessionCompleted: onCompleted })
+      const initializing = controller.initialize()
+
+      // The listener is registered synchronously; the alarm is dispatched
+      // before the stored sessions have been read back.
+      expect(addListener).toHaveBeenCalledTimes(1)
+      const onAlarm = addListener.mock.calls[0][0] as (alarm: chrome.alarms.Alarm) => void
+      onAlarm({ name: `session-poll-${sessionId}-1`, scheduledTime: now })
+
+      await initializing
+      await vi.advanceTimersByTimeAsync(0)
+      await vi.advanceTimersByTimeAsync(1)
+
+      // The poll ran exactly once (alarm and restored timer do not both
+      // run it), and being the last one it resolved the session.
+      expect(mockPollOnce).toHaveBeenCalledTimes(1)
+      expect(onCompleted).toHaveBeenCalledTimes(1)
+      expect(onCompleted.mock.calls[0][0].id).toBe(sessionId)
+      expect(onCompleted.mock.calls[0][1]).toEqual({ status: "timedout" })
+    })
+
+    it("ignores an alarm for a session that no longer exists", async () => {
+      const onCompleted = vi.fn()
+      const addListener = chrome.alarms.onAlarm.addListener as unknown as ReturnType<typeof vi.fn>
+      addListener.mockClear()
+
+      const controller = createController({ onSessionCompleted: onCompleted })
+      const initializing = controller.initialize()
+      const onAlarm = addListener.mock.calls[0][0] as (alarm: chrome.alarms.Alarm) => void
+      onAlarm({ name: "session-poll-gone-3", scheduledTime: Date.now() })
+
+      await initializing
+      await vi.advanceTimersByTimeAsync(1)
+
+      expect(mockPollOnce).not.toHaveBeenCalled()
+      expect(onCompleted).not.toHaveBeenCalled()
+    })
+
     it("should use alarm fallback when timer fails", async () => {
       const onCompleted = vi.fn()
       const controller = createController({ onSessionCompleted: onCompleted })

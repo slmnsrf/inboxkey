@@ -760,4 +760,156 @@ describe('PopupCacheManager', () => {
       expect(savedCache.codes).toBeUndefined()
     })
   })
+
+  describe('merging new items with the existing cache', () => {
+    const mailbox = (id: string) => ({
+      id,
+      providerId: 'imap-bridge' as const,
+      email: `${id}@example.com`,
+      addedAt: 0,
+      lastSyncedAt: 0,
+    })
+
+    const code = (value: string, timestamp: number, mailboxId = 'mbx-1'): StoredCode => ({
+      code: value,
+      timestamp,
+      source: 'noreply@example.com - Your code',
+      used: false,
+      mailboxId,
+    })
+
+    it('keeps items from earlier polls when a later poll brings a different item', async () => {
+      const manager = new PopupCacheManager()
+      const now = Date.now()
+
+      await manager.updateWithNewCodes([code('111111', now - 60_000)], 1)
+      await manager.updateWithNewCodes([code('222222', now)], 1)
+
+      const cache = await manager.getCache()
+      expect(cache.codes.map(c => c.code).sort()).toEqual(['111111', '222222'])
+    })
+
+    it('preserves usedAt and seenAt when the same code is added again', async () => {
+      const manager = new PopupCacheManager()
+      const receivedAt = Date.now() - 30_000
+
+      await manager.updateWithNewCodes([code('333333', receivedAt)], 1)
+      await manager.markCodesSeen()
+      await manager.markCodeUsed('333333')
+
+      // The same message is extracted again by a later poll.
+      await manager.updateWithNewCodes([code('333333', receivedAt)], 1)
+
+      const cache = await manager.getCache()
+      expect(cache.items).toHaveLength(1)
+      expect(cache.items[0].seenAt).toBeGreaterThan(0)
+      expect(cache.items[0].usedAt).toBeGreaterThan(0)
+    })
+
+    it('preserves openedAt and seenAt when the same link is added again', async () => {
+      const manager = new PopupCacheManager()
+      const receivedAt = Date.now() - 30_000
+      const link: StoredCode = {
+        code: 'magic-link:https://example.com/login?token=abc',
+        timestamp: receivedAt,
+        source: 'noreply@example.com - Sign in',
+        used: false,
+        siteMatch: 'example.com',
+        mailboxId: 'mbx-1',
+      }
+
+      await manager.updateWithNewCodes([link], 1)
+      await manager.markCodesSeen()
+      await manager.markLinkOpened('https://example.com/login?token=abc')
+
+      await manager.updateWithNewCodes([{ ...link }], 1)
+
+      const cache = await manager.getCache()
+      expect(cache.items).toHaveLength(1)
+      expect(cache.items[0].seenAt).toBeGreaterThan(0)
+      expect(cache.items[0].openedAt).toBeGreaterThan(0)
+    })
+
+    it('leaves a new, different item unseen next to a seen one', async () => {
+      const manager = new PopupCacheManager()
+      const now = Date.now()
+
+      await manager.updateWithNewCodes([code('444444', now - 60_000)], 1)
+      await manager.markCodesSeen()
+      await manager.updateWithNewCodes([code('555555', now)], 1)
+
+      const cache = await manager.getCache()
+      const byCode = new Map(cache.codes.map(c => [c.code, c]))
+      expect(byCode.get('444444')?.seenAt).toBeGreaterThan(0)
+      expect(byCode.get('555555')?.seenAt).toBeUndefined()
+    })
+
+    it('drops existing items that expired and keeps at most five', async () => {
+      const manager = new PopupCacheManager()
+      const now = Date.now()
+
+      mockStorage.set('inboxkey.popup_cache', {
+        items: [
+          {
+            kind: 'code',
+            id: 'imap-bridge:mbx-1:1',
+            providerId: 'imap-bridge',
+            source: 'noreply@example.com - Old',
+            receivedAt: now - 60 * 60 * 1000,
+            score: 0.9,
+            code: '000001',
+            len: 6,
+          },
+        ],
+        lastSync: now,
+        mailboxCount: 1,
+        ts: now,
+      })
+
+      await manager.updateWithNewCodes(
+        Array.from({ length: 6 }, (_, i) => code(`90000${i}`, now - i * 1000)),
+        1
+      )
+
+      const cache = await manager.getCache()
+      expect(cache.items).toHaveLength(5)
+      expect(cache.codes.map(c => c.code)).not.toContain('000001')
+    })
+
+    it('prunes items of a mailbox that is no longer connected', async () => {
+      const manager = new PopupCacheManager()
+      const now = Date.now()
+
+      await manager.updateWithNewCodes(
+        [code('666666', now - 5000, 'mbx-1'), code('777777', now - 4000, 'mbx-2')],
+        2,
+        [mailbox('mbx-1'), mailbox('mbx-2')]
+      )
+
+      // mbx-2 was removed; a later poll for mbx-1 must not keep its items.
+      await manager.updateWithNewCodes([code('888888', now, 'mbx-1')], 1, [mailbox('mbx-1')])
+
+      const cache = await manager.getCache()
+      expect(cache.codes.map(c => c.code).sort()).toEqual(['666666', '888888'])
+    })
+
+    it('warmCache replaces the cache, so clearing does not bring items back', async () => {
+      const manager = new PopupCacheManager()
+      const now = Date.now()
+
+      await manager.updateWithNewCodes([code('121212', now)], 1, [mailbox('mbx-1')])
+
+      // "Clear cache" and mailbox add/remove: drop the stored cache, then
+      // warm with nothing.
+      mockStorage.delete('inboxkey.popup_cache')
+      await manager.warmCache([], 1, [mailbox('mbx-1')])
+
+      expect((await manager.getCache()).items).toHaveLength(0)
+      expect(mockStorage.get('inboxkey.popup_cache').items).toHaveLength(0)
+
+      // A later poll adds only what it found.
+      await manager.updateWithNewCodes([code('343434', now)], 1, [mailbox('mbx-1')])
+      expect((await manager.getCache()).codes.map(c => c.code)).toEqual(['343434'])
+    })
+  })
 })
