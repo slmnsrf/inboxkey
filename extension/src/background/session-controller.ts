@@ -1232,12 +1232,14 @@ export class SessionController {
       // arrivals: a restored session comes back with its persisted pool,
       // and another session may have delivered one of its messages in
       // the meantime.
-      const siteETLD = extractETLD(new URL(session.url).hostname)
+      const sessionPageHost = new URL(session.url).hostname
+      const siteETLD = extractETLD(sessionPageHost)
       const eligibleCodes: SessionMatcherCode[] = []
       for (const c of session.newArrivalCodes ?? []) {
         if (!isPoolCodeEntry(c)) continue
         const eligible = isNewArrivalCandidateEligibleForAutofill({
           siteETLD,
+          pageHost: sessionPageHost,
           detectedChannels: session.detectedChannels,
           provider: c.provider,
           source: c.source,

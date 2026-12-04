@@ -14,6 +14,7 @@
  * as the registrable domain — see SHARED_HOST_BLOCKLIST in constants.
  */
 
+import { getDomain } from "tldts"
 import { domainAffinity, extractETLD } from "@/lib/matching/domain-affinity"
 import { SITE_ONLY_ALIAS_DOMAINS } from "@/lib/matching/scoring-config"
 import { SHARED_HOST_BLOCKLIST } from "@/lib/constants"
@@ -22,6 +23,12 @@ type SessionChannel = 'email' | 'sms'
 
 export interface NewArrivalCandidateEligibilityInput {
   siteETLD: string
+  /**
+   * Full hostname of the page. Needed to recognise pages on shared
+   * hosting, which the registrable domain alone cannot show. Falls back
+   * to `siteETLD` when absent.
+   */
+  pageHost?: string
   detectedChannels: ReadonlyArray<SessionChannel>
   provider?: string
   source?: string
@@ -104,7 +111,22 @@ export function isNewArrivalCandidateEligibleForAutofill(
     return true
   }
 
-  return isStrictDomainMatch(input.siteETLD, input.senderETLD)
+  return isStrictDomainMatch(input.pageHost ?? input.siteETLD, input.senderETLD)
+}
+
+/**
+ * True when the page sits on a hosting suffix that hands out subdomains
+ * to unrelated owners (tenant.workers.dev, app.herokuapp.com). The
+ * public suffix list marks these as private suffixes: with them taken
+ * into account the registrable domain is the tenant's own subdomain,
+ * without them it is the shared suffix. The two differing is the sign.
+ *
+ * On such a page the registrable domain says nothing about who owns the
+ * page, so a sender match against it is no evidence.
+ */
+export function isSharedHostingPage(pageHost: string): boolean {
+  const host = pageHost.toLowerCase().trim()
+  return getDomain(host) !== getDomain(host, { allowPrivateDomains: true })
 }
 
 /**
@@ -128,10 +150,12 @@ export function isStrictDomainMatch(
   const siteETLD = extractETLD(pageHost)
   if (!siteETLD) return false
 
-  // Shared-host pages can't use the domain-match path. PSL gap:
-  // tldts returns the shared suffix as the registrable domain for
-  // arbitrary subdomains (e.g. attacker.github.io → github.io).
+  // Shared-host pages can't use the domain-match path: the registrable
+  // domain is the shared suffix for every tenant (attacker.github.io and
+  // victim.github.io both reduce to github.io). The public suffix list
+  // covers most hosting suffixes; the blocklist holds the ones it lacks.
   if (SHARED_HOST_BLOCKLIST.has(siteETLD)) return false
+  if (isSharedHostingPage(pageHost)) return false
 
   // A public mailbox domain says nothing about who sent the mail, not
   // even on that provider's own sign-in page: anyone can hold an address

@@ -277,6 +277,23 @@ describe('Submit Button Finder', () => {
   })
 
   describe('Dangerous pattern blocking', () => {
+    it('should block buttons that request a replacement code', async () => {
+      for (const label of ['Send a new code', 'Send another code', 'Get a new code']) {
+        document.body.innerHTML = ''
+        const form = document.createElement('form')
+        const field = document.createElement('input')
+        field.type = 'text'
+        const button = document.createElement('button')
+        button.textContent = label
+
+        form.appendChild(field)
+        form.appendChild(button)
+        document.body.appendChild(form)
+
+        expect(await findSubmitButton({ field }), label).toBeNull()
+      }
+    })
+
     it('should block "delete" button', async () => {
       const form = document.createElement('form')
       const field = document.createElement('input')

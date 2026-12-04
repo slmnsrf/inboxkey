@@ -69,6 +69,27 @@ describe("isStrictDomainMatch", () => {
       expect(isStrictDomainMatch("victim.github.io", "github.io")).toBe(false)
     })
 
+    it("rejects pages on hosting suffixes known from the public suffix list", () => {
+      // None of these is on the explicit blocklist. Two tenants of one
+      // suffix share a registrable domain, so a sender under the suffix
+      // must not match a page under it.
+      for (const host of [
+        "tenant.workers.dev",
+        "app.herokuapp.com",
+        "project.supabase.co",
+        "home.duckdns.org",
+        "site.onrender.com",
+      ]) {
+        expect(isStrictDomainMatch(host, extractETLD(host)), host).toBe(false)
+      }
+    })
+
+    it("keeps pages on an organisation's own subdomains eligible", () => {
+      expect(isStrictDomainMatch("login.example.com", "example.com")).toBe(true)
+      expect(isStrictDomainMatch("acme.my.salesforce.com", "salesforce.com")).toBe(true)
+      expect(isStrictDomainMatch("www.bbc.co.uk", "bbc.co.uk")).toBe(true)
+    })
+
     it("rejects vercel.app page", () => {
       expect(extractETLD("myapp.vercel.app")).toBe("vercel.app")
       expect(isStrictDomainMatch("myapp.vercel.app", "vercel.app")).toBe(false)
@@ -273,11 +294,17 @@ describe("isNewArrivalCandidateEligibleForAutofill", () => {
     ) =>
       isNewArrivalCandidateEligibleForAutofill({
         siteETLD: extractETLD(pageHost),
+        pageHost,
         detectedChannels: ["email"],
         provider: "imap-bridge",
         senderETLD,
         ...extra,
       })
+
+    it("rejects a sender under a hosting suffix on another tenant's page", () => {
+      expect(emailCandidate("attacker.workers.dev", "workers.dev")).toBe(false)
+      expect(emailCandidate("attacker.herokuapp.com", "herokuapp.com")).toBe(false)
+    })
 
     it("accepts a sender whose registrable domain equals the page's", () => {
       expect(emailCandidate("example.com", "example.com")).toBe(true)
