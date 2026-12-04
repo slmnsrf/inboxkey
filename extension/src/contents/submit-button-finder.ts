@@ -69,6 +69,7 @@ export interface ButtonFindResult {
  * 1. Form-based: Buttons within field.closest('form')
  * 2. Container-based: Buttons within field.closest('div, section, main')
  * 3. Document-wide: Buttons within 500px of field
+ * 4. MANDATORY safe pattern match
  *
  * TIER 2 (Same-form pseudo-buttons - safe default):
  * 1. Same form / role=form scope only
@@ -83,9 +84,10 @@ export interface ButtonFindResult {
  * 4. MANDATORY safe pattern match
  *
  * Scoring (0-100):
- * Semantic: + 30 (type=submit), + 50 (safe pattern), + 10 (first button)
- * Pseudo: + 50 (MANDATORY safe pattern), + 15 (role=button), - 10 (anchor tag), proximity bonuses
- * - ∞: Dangerous pattern, empty text, hidden, disabled
+ * Both tiers: + 50 (MANDATORY safe pattern)
+ * Semantic: + 30 (type=submit), + 10 (first button)
+ * Pseudo: + 15 (role=button), - 10 (anchor tag), proximity bonuses
+ * - ∞: Dangerous pattern, no safe pattern, empty text, hidden, disabled
  *
  * Threshold: Returns null if no button scores >= 50
  * Timeout: Returns null if search exceeds timeout (default 500ms)
@@ -317,9 +319,24 @@ function scoreButton(
     return { element: button, score: 0, reasons: ['disabled'] }
   }
 
+  // SAFETY CHECK 5 (SAFEGUARD 4): MANDATORY safe pattern match, in every
+  // tier. Structural signals alone (type=submit, first button, same form,
+  // close to the field) used to be enough for a semantic button to reach
+  // the threshold, which also made "Use another method" style submit
+  // buttons clickable.
+  if (!matchesSafePattern(text)) {
+    if (debugMode) {
+      console.log(`[ButtonFinder] Rejected ${tier} button: No safe pattern`, text)
+    }
+    return { element: button, score: 0, reasons: ['no_safe_pattern'] }
+  }
+
+  score += 50
+  reasons.push('safe_pattern')
+
   // TIER-SPECIFIC SCORING
   if (tier === 'semantic') {
-    // Semantic buttons: easier to reach threshold
+    // Semantic buttons: native submit controls get a head start
     if (button.tagName === 'BUTTON' && button.getAttribute('type') === 'submit') {
       score += 30
       reasons.push('type_submit')
@@ -328,24 +345,8 @@ function scoreButton(
       reasons.push('input_submit')
     }
 
-    if (matchesSafePattern(text)) {
-      score += 50
-      reasons.push('safe_pattern')
-    }
-
   } else {
-    // Pseudo-buttons: MANDATORY safe pattern + penalties
-
-    // SAFEGUARD 4: MANDATORY safe pattern match
-    if (!matchesSafePattern(text)) {
-      if (debugMode) {
-        console.log('[ButtonFinder] Rejected pseudo-button: No safe pattern', text)
-      }
-      return { element: button, score: 0, reasons: ['no_safe_pattern'] }
-    }
-
-    score += 50
-    reasons.push('safe_pattern')
+    // Pseudo-buttons: penalties and proximity limits
 
     // SAFEGUARD 5: Anchor tag penalty
     if (button.tagName === 'A') {

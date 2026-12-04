@@ -307,6 +307,23 @@
   "toast_dismiss_aria": {
     "message": "[Ðîsmîss ñõtîfîçåtîõñ one two three]"
   },
+  "toast_code_manual_copy_title": {
+    "message": "[Vërîfîçåtîõñ çõðë: $CODE$ one two three]",
+    "placeholders": {
+      "code": {
+        "content": "$1"
+      }
+    }
+  },
+  "toast_code_manual_copy_hint": {
+    "message": "[Thë çõðë çõülð ñõt bë çõþîëð tõ thë çlîþbõårð. Ît çåñ bë ëñtërëð bý håñð. one two three]"
+  },
+  "toast_extension_updated_title": {
+    "message": "[Thë ëxtëñsîõñ wås üþðåtëð one two three]"
+  },
+  "toast_extension_updated_message": {
+    "message": "[Rëlõåðîñğ thë þåğë rëstõrës ÎñbõxKëý. one two three]"
+  },
   "firstrun_bridge_title": {
     "message": "[Îñståll thë ÎñbõxBrîðğë hëlþër one two three]"
   },

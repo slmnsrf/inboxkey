@@ -29,8 +29,8 @@ const ANIMATION_DURATION_MS = 300
 
 /**
  * Pending dismiss/fade timers, so cancelPendingNotifications() can
- * clear them on page unload / SPA route change instead of leaking
- * callbacks that fire against a stale document.
+ * clear them when the page is hidden instead of leaking callbacks
+ * that fire against a stale document.
  */
 const pendingTimers = new Set<ReturnType<typeof setTimeout>>()
 
@@ -39,11 +39,19 @@ function trackTimer(id: ReturnType<typeof setTimeout>): ReturnType<typeof setTim
   return id
 }
 
+/**
+ * Cancel all pending dismiss timers and remove the toasts they belonged
+ * to. Without its timer a toast would never go away, which matters when
+ * the page is later restored from the back/forward cache.
+ */
 export function cancelPendingNotifications(): void {
   for (const id of pendingTimers) {
     clearTimeout(id)
   }
   pendingTimers.clear()
+
+  if (!isHTMLDocument()) return
+  document.querySelectorAll('.inboxkey-notification').forEach(toast => toast.remove())
 }
 
 /**
@@ -75,13 +83,14 @@ export function showNotification(options: NotificationOptions): void {
   document.body.appendChild(notification)
 
   const dismissAndRestore = (): void => {
-    dismissNotification(notification)
     // Only restore focus if the toast (or one of its descendants) is the
-    // current focused element — otherwise the user has moved on and we
+    // current focused element. Otherwise the user has moved on and we
     // shouldn't yank them back. Also require the anchor to still be in
-    // the document and focusable.
+    // the document and focusable. Read before dismissing: under reduced
+    // motion the toast leaves the DOM at once and takes focus with it.
     const active = document.activeElement
     const focusInsideToast = active != null && notification.contains(active)
+    dismissNotification(notification)
     if (focusInsideToast && focusAnchor && focusAnchor.isConnected && typeof focusAnchor.focus === 'function') {
       try { focusAnchor.focus() } catch { /* anchor may have become non-focusable */ }
     }
@@ -118,6 +127,10 @@ function createNotificationElement(
 
   const content = document.createElement('div')
   content.className = 'inboxkey-notification-content'
+  // Live region for screen readers: errors interrupt, everything else is
+  // announced when the user is idle. The role sits on the text wrapper so
+  // the close button is not read out as part of the message.
+  content.setAttribute('role', type === 'error' ? 'alert' : 'status')
 
   const titleEl = document.createElement('div')
   titleEl.className = 'inboxkey-notification-title'
@@ -144,9 +157,26 @@ function createNotificationElement(
 }
 
 /**
+ * True when the user asked the system to minimize motion.
+ */
+function prefersReducedMotion(): boolean {
+  try {
+    return window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true
+  } catch {
+    return false
+  }
+}
+
+/**
  * Dismiss a notification with animation
  */
 function dismissNotification(notification: HTMLDivElement): void {
+  // No slide-out under reduced motion: the toast is removed at once.
+  if (prefersReducedMotion()) {
+    notification.remove()
+    return
+  }
+
   notification.style.animation = `inboxkeySlideIn ${ANIMATION_DURATION_MS}ms ease-out reverse`
 
   const fadeId = trackTimer(setTimeout(() => {
@@ -255,6 +285,16 @@ function injectStyles(): void {
 
     .inboxkey-notification-close:focus-visible {
       box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.6);
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .inboxkey-notification {
+        animation: none !important;
+      }
+
+      .inboxkey-notification-close {
+        transition: none;
+      }
     }
   `
 

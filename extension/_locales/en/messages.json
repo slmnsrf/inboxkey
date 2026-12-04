@@ -102,6 +102,10 @@
     "message": "Open Link",
     "description": "Open magic link button with descriptive text"
   },
+  "button_opening": {
+    "message": "Opening...",
+    "description": "Open link button label while the link is being opened"
+  },
   "button_opened": {
     "message": "Opened",
     "description": "Opened confirmation"
@@ -160,6 +164,16 @@
       "domain": {
         "content": "$2",
         "example": "example.com"
+      }
+    }
+  },
+  "aria_open_link_simple": {
+    "message": "Open link $ITEM$",
+    "description": "ARIA label for the open link button on a link card. $ITEM$ is the email subject, sender or link address.",
+    "placeholders": {
+      "item": {
+        "content": "$1",
+        "example": "Sign in to Example"
       }
     }
   },
@@ -555,6 +569,28 @@
   "toast_dismiss_aria": {
     "message": "Dismiss notification",
     "description": "Accessible label for the close (×) button on content-script toasts."
+  },
+  "toast_code_manual_copy_title": {
+    "message": "Verification code: $CODE$",
+    "description": "Toast title shown on the page when the code could be neither filled in nor copied to the clipboard. $CODE$ is the OTP value (e.g. 123456).",
+    "placeholders": {
+      "code": {
+        "content": "$1",
+        "example": "123456"
+      }
+    }
+  },
+  "toast_code_manual_copy_hint": {
+    "message": "The code could not be copied to the clipboard. It can be entered by hand.",
+    "description": "Toast body shown beneath the manual-copy title."
+  },
+  "toast_extension_updated_title": {
+    "message": "The extension was updated",
+    "description": "Toast title shown on a page that was open while the extension was updated or reloaded."
+  },
+  "toast_extension_updated_message": {
+    "message": "Reloading the page restores InboxKey.",
+    "description": "Toast body shown beneath the extension-updated title."
   },
   "toast_link_opened": {
     "message": "Link opened",
@@ -1952,6 +1988,10 @@
     "message": "Connection failed",
     "description": "Test connection failed"
   },
+  "value_not_available": {
+    "message": "N/A",
+    "description": "Shown in place of an email subject or sender that is not available"
+  },
   "time_just_now_short": {
     "message": "now",
     "description": "Short label for 'just now' time (under 60 seconds ago)"
@@ -1963,6 +2003,26 @@
       "COUNT": {
         "content": "$1",
         "example": "3"
+      }
+    }
+  },
+  "time_hours_short": {
+    "message": "$COUNT$h ago",
+    "description": "Short label for hours ago (e.g. '2h ago')",
+    "placeholders": {
+      "COUNT": {
+        "content": "$1",
+        "example": "2"
+      }
+    }
+  },
+  "time_days_short": {
+    "message": "$COUNT$d ago",
+    "description": "Short label for days ago (e.g. '4d ago')",
+    "placeholders": {
+      "COUNT": {
+        "content": "$1",
+        "example": "4"
       }
     }
   },

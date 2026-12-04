@@ -64,21 +64,47 @@ function dispatchFillEvents(field: HTMLInputElement, value: string): void {
 }
 
 /**
- * Autofill a verification code into an input field
- * @returns true if successful, false if field is not fillable
+ * Outcome of an autofill attempt.
+ * - `filled`: the code was written into the field (or its split group)
+ * - `failed`: the field could not be filled; a fallback such as the
+ *   clipboard is appropriate
+ * - `disabled`: InboxKey is turned off for this site; nothing was done and
+ *   nothing else may be done with the code on this page
  */
-export async function autofillCode(options: AutofillOptions): Promise<boolean> {
-  const { code, field } = options
+export type AutofillOutcome = 'filled' | 'failed' | 'disabled'
 
+/**
+ * Autofill a verification code into an input field and report why it did
+ * not happen, so callers can tell "could not fill" from "must not fill".
+ */
+export async function attemptAutofill(options: AutofillOptions): Promise<AutofillOutcome> {
   // Check if domain is enabled
   const domain = extractDomain(window.location.href)
   if (domain) {
     const enabled = await isDomainEnabled(domain)
     if (!enabled) {
       console.log('[Autofill] Domain is disabled, skipping autofill')
-      return false
+      return 'disabled'
     }
   }
+
+  return (await fillTargetField(options)) ? 'filled' : 'failed'
+}
+
+/**
+ * Autofill a verification code into an input field
+ * @returns true if successful, false if field is not fillable
+ */
+export async function autofillCode(options: AutofillOptions): Promise<boolean> {
+  return (await attemptAutofill(options)) === 'filled'
+}
+
+/**
+ * Validate the target and write the code. The site-enabled check has
+ * already passed when this runs.
+ */
+async function fillTargetField(options: AutofillOptions): Promise<boolean> {
+  const { code, field } = options
 
   // Validation checks
   if (!code || code.length === 0) {
@@ -86,8 +112,9 @@ export async function autofillCode(options: AutofillOptions): Promise<boolean> {
     return false
   }
 
-  // Check if field still exists in DOM
-  if (!document.contains(field)) {
+  // Check if field is still attached to the page. isConnected also covers
+  // inputs inside a shadow root, which document.contains() does not reach.
+  if (!field.isConnected) {
     console.log('[Autofill] Field no longer exists in DOM')
     return false
   }
@@ -184,6 +211,11 @@ async function fillSingleField(field: HTMLInputElement, code: string): Promise<b
  * Autofill code across multiple split inputs (e.g., Steam's 5-input code)
  * Distributes code character-by-character: "12345" → "1" "2" "3" "4" "5"
  *
+ * Groups whose cells each take several characters are filled in chunks:
+ * when every fillable cell shares maxLength m > 1 and the code is exactly
+ * cells x m long, each cell receives m characters ("12345678" across four
+ * maxLength=2 cells → "12" "34" "56" "78").
+ *
  * Special-case: asymmetric-leader groups where only the leader has a
  * `name` attribute (cells are presentation-only). The page submits the
  * full code from the leader; per-cell distribution would corrupt the
@@ -213,32 +245,44 @@ async function autofillSplitInputs(
   }
 
   const inputs = group.inputs
-  const chars = code.split('')
 
   // Filter to fillable inputs only (skip readOnly, disabled)
   const fillableInputs = inputs.filter(input => !input.readOnly && !input.disabled)
 
-  console.log(`[Autofill] Distributing ${chars.length} characters across ${fillableInputs.length} fillable inputs (${inputs.length} total)`)
+  // One character per cell, unless every fillable cell shares a larger
+  // maxLength and the code fills all of them exactly.
+  const sharedMaxLength =
+    fillableInputs.length > 0 &&
+    fillableInputs.every(input => input.maxLength === fillableInputs[0].maxLength)
+      ? fillableInputs[0].maxLength
+      : 1
+  const charsPerCell =
+    sharedMaxLength > 1 && code.length === fillableInputs.length * sharedMaxLength
+      ? sharedMaxLength
+      : 1
 
-  // Strict shape contract: code length must exactly match fillable input count
-  if (chars.length !== fillableInputs.length) {
+  console.log(`[Autofill] Distributing ${code.length} characters across ${fillableInputs.length} fillable inputs (${inputs.length} total, ${charsPerCell} per input)`)
+
+  // Strict shape contract: the code must fill every fillable input exactly
+  if (code.length !== fillableInputs.length * charsPerCell) {
     console.log(
-      `[Autofill] Shape mismatch: code has ${chars.length} chars but ${fillableInputs.length} fillable inputs`
+      `[Autofill] Shape mismatch: code has ${code.length} chars but ${fillableInputs.length} fillable inputs`
     )
     return false
   }
 
-  // Fill each fillable input with one character
+  // Fill each fillable input with its share of the code
   for (let i = 0; i < fillableInputs.length; i++) {
     const input = fillableInputs[i]
+    const chunk = code.slice(i * charsPerCell, (i + 1) * charsPerCell)
 
     // Focus the input
     input.focus()
 
     // Use the native setter so React/AntD controlled inputs observe the
     // value change, then dispatch the browser-like event sequence.
-    setNativeInputValue(input, chars[i])
-    dispatchFillEvents(input, chars[i])
+    setNativeInputValue(input, chunk)
+    dispatchFillEvents(input, chunk)
 
     // Mark as filled
     input.setAttribute('data-inboxkey-filled', 'true')

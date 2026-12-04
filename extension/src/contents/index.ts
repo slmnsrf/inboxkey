@@ -21,7 +21,7 @@ import {
   isFieldWatched,
   stopActiveWatch,
 } from './watch-session'
-import { autofillCode, clearAutofillTracking } from './autofill'
+import { attemptAutofill, clearAutofillTracking } from './autofill'
 import type { DetectionResult } from '@/lib/types'
 import { isExtensionEnabled } from '@/lib/utils/domain'
 import { isHTMLDocument } from '@/lib/utils/is-html-document'
@@ -44,13 +44,13 @@ let globalProcessedRepresentatives: Set<HTMLInputElement> | null = null
 
 /**
  * URL change detection timer for SPA navigation
- * Cleared on page unload to prevent memory leaks
+ * Cleared when the page is hidden to prevent memory leaks
  */
-let urlCheckTimer: ReturnType<typeof setInterval> | null = null
+let urlCheckTimer: number | null = null
 
 /**
  * Watcher instance returned by initPasswordlessWatcher().
- * Called on beforeunload to remove listeners.
+ * Cleaned up when the page is hidden to remove listeners.
  */
 let passwordlessWatcher: PasswordlessWatcher | null = null
 
@@ -96,6 +96,68 @@ export function clearProcessedFields(): void {
     inputs: HTMLInputElement[]
     handler: () => void
   }>()
+
+  /**
+   * Fields whose session the user dismissed with Escape. They stay quiet
+   * for the rest of this page view: a rescan must not start listening
+   * again on a field the user just asked InboxKey to leave alone.
+   * Cleared on navigation (including in-page route changes).
+   */
+  const dismissedFields = new Set<HTMLInputElement>()
+
+  /**
+   * Observer that stops the session once the watched field leaves the page.
+   */
+  let fieldRemovalObserver: MutationObserver | null = null
+
+  /**
+   * Batch and debounce timer of the dynamic-detection path.
+   */
+  const pendingFields = new Map<HTMLInputElement, DetectionResult>()
+  let dynamicDebounceTimer: number | null = null
+
+  /**
+   * True between initialize() and teardown(). Keeps initialization from
+   * running twice for the same page visit.
+   */
+  let running = false
+
+  /**
+   * Bumped by every initialize() and teardown(). Asynchronous steps
+   * remember the value they started with and stop once it has moved on,
+   * so work that was in flight when the page was hidden cannot set up
+   * observers, timers or sessions afterwards.
+   */
+  let lifecycleGeneration = 0
+
+  /**
+   * Release everything that marks a field as handled: focus-gate
+   * listeners, marker attributes and the detector's memory of it.
+   * Afterwards the field can be detected again like a new one.
+   */
+  function releaseField(
+    representativeField: HTMLInputElement,
+    inputs: HTMLInputElement[]
+  ): void {
+    const entry = focusGateRegistry.get(representativeField)
+    if (entry) {
+      for (const input of entry.inputs) {
+        input.removeAttribute('data-inboxkey-focus-gated')
+        input.removeEventListener('focus', entry.handler)
+      }
+      focusGateRegistry.delete(representativeField)
+    }
+    representativeField.removeAttribute('data-inboxkey-focus-gated')
+    representativeField.removeAttribute('data-inboxkey-watching')
+    // Drop the field from the detector's WeakSet too. Without this,
+    // the mutation/focus/pageshow rescan paths would still treat the
+    // input as "already detected" and skip it on resend / retry /
+    // SPA route changes that don't replace the DOM node.
+    for (const input of inputs) {
+      detector.forgetField(input)
+      globalProcessedRepresentatives?.delete(input)
+    }
+  }
 
   /**
    * Determine if the focus gate should be bypassed for this field.
@@ -213,6 +275,11 @@ export function clearProcessedFields(): void {
       return
     }
 
+    // Dismissed with Escape earlier in this page view
+    if (dismissedFields.has(representativeField)) {
+      return
+    }
+
     // Check if already watching this field (or its group representative)
     if (isFieldWatched(representativeField)) {
       return
@@ -223,25 +290,7 @@ export function clearProcessedFields(): void {
     // so the field can be re-detected on SPA resend/retry flows.
     function cleanupFocusGate(): void {
       clearProcessedFields()
-      const entry = focusGateRegistry.get(representativeField)
-      if (entry) {
-        for (const input of entry.inputs) {
-          input.removeAttribute('data-inboxkey-focus-gated')
-          input.removeEventListener('focus', entry.handler)
-        }
-        focusGateRegistry.delete(representativeField)
-      }
-      representativeField.removeAttribute('data-inboxkey-focus-gated')
-      representativeField.removeAttribute('data-inboxkey-watching')
-      // Drop the field from the detector's WeakSet too. Without this,
-      // the mutation/focus/pageshow rescan paths would still treat the
-      // input as "already detected" and skip it on resend / retry /
-      // SPA route changes that don't replace the DOM node.
-      const allInputs = group ? group.inputs : [field]
-      for (const input of allInputs) {
-        detector.forgetField(input)
-        globalProcessedRepresentatives?.delete(input)
-      }
+      releaseField(representativeField, group ? group.inputs : [field])
     }
 
     // Start watch session on representative field
@@ -262,14 +311,21 @@ export function clearProcessedFields(): void {
         },
         onAutofill: async (result, targetField) => {
           // Try to autofill the code
-          const success = await autofillCode({
+          const outcome = await attemptAutofill({
             code: result.code,
             field: targetField,
           })
-          return success
+          // "disabled" is passed through so the session skips every
+          // fallback (clipboard, toast, system notification) as well.
+          return outcome === 'disabled' ? 'disabled' : outcome === 'filled'
         },
         onTimeout: () => {
           cleanupFocusGate()
+        },
+        // Canceled by the background, dismissed with Escape, or the
+        // connection to the background was lost.
+        onDismissed: () => {
+          dismissedFields.add(representativeField)
         },
         onCanceled: () => {
           cleanupFocusGate()
@@ -283,8 +339,10 @@ export function clearProcessedFields(): void {
 
   /**
    * Detect existing fields on page load
+   *
+   * @param isStale - true once the page was hidden after this run started
    */
-  async function detectExistingFields(): Promise<void> {
+  async function detectExistingFields(isStale: () => boolean): Promise<void> {
     // SMS cache is hydrated in initialize() before this function is called.
 
     // Check automation level setting
@@ -298,6 +356,10 @@ export function clearProcessedFields(): void {
     } catch (error) {
       console.log('[InboxKey] Failed to check automation level:', error)
       // Continue with default behavior on error
+    }
+
+    if (isStale()) {
+      return
     }
 
     const results = detector.detectExisting({ strictVisibility: true })
@@ -325,17 +387,18 @@ export function clearProcessedFields(): void {
    * Start observing for dynamically injected fields
    */
   function startDynamicDetection(): void {
-    const pendingFields = new Map<HTMLInputElement, DetectionResult>()
-    let debounceTimer: number | null = null
-
     // globalProcessedRepresentatives already initialized in initialize()
 
     // Clear Set on SPA navigation AND notify the passwordless watcher
     // (which can't observe page-world history.pushState in Chrome MV3 ISOLATED).
     let lastUrl = window.location.href
+    if (urlCheckTimer !== null) {
+      window.clearInterval(urlCheckTimer)
+    }
     urlCheckTimer = window.setInterval(() => {
       if (window.location.href !== lastUrl) {
         globalProcessedRepresentatives?.clear()
+        dismissedFields.clear()
         passwordlessWatcher?.onUrlChanged()
         lastUrl = window.location.href
       }
@@ -346,12 +409,14 @@ export function clearProcessedFields(): void {
       pendingFields.set(field, detectionResult)
 
       // Clear existing timer
-      if (debounceTimer !== null) {
-        clearTimeout(debounceTimer)
+      if (dynamicDebounceTimer !== null) {
+        window.clearTimeout(dynamicDebounceTimer)
       }
 
       // Wait 50ms to batch rapid injections (e.g., 5 inputs injected together)
-      debounceTimer = window.setTimeout(async () => {
+      dynamicDebounceTimer = window.setTimeout(async () => {
+        dynamicDebounceTimer = null
+        const generation = lifecycleGeneration
         const entries = Array.from(pendingFields.entries())
         pendingFields.clear()
 
@@ -365,6 +430,11 @@ export function clearProcessedFields(): void {
           }
         } catch (error) {
           console.log('[InboxKey] Failed to check automation level:', error)
+        }
+
+        // The page was hidden while the setting was being read.
+        if (generation !== lifecycleGeneration) {
+          return
         }
 
         // Process each batched field using the detection result passed from FieldDetector
@@ -383,8 +453,9 @@ export function clearProcessedFields(): void {
             continue
           }
 
-          // Skip if not in DOM
-          if (!document.contains(representative)) {
+          // Skip if no longer attached. isConnected also covers inputs
+          // inside a shadow root, which document.contains() does not reach.
+          if (!representative.isConnected) {
             continue
           }
 
@@ -401,31 +472,53 @@ export function clearProcessedFields(): void {
   }
 
   /**
-   * Initialize the content script
+   * Initialize the content script.
+   *
+   * Runs on load and again each time the page returns from the
+   * back/forward cache. `running` makes a second call a no-op until
+   * teardown() has run, and every resource lives in a single slot
+   * (detector observation, urlCheckTimer, fieldRemovalObserver,
+   * passwordlessWatcher), so there is never more than one of each.
    */
   async function initialize(): Promise<void> {
+    if (running) {
+      return
+    }
+    running = true
+    const generation = ++lifecycleGeneration
+    const isStale = (): boolean => generation !== lifecycleGeneration
+
     // Initialize processed set BEFORE detection (focus gate needs it)
     globalProcessedRepresentatives = new Set<HTMLInputElement>()
 
     // Hydrate SMS cache once before any detection (prevents race where
     // MutationObserver evaluates SMS fields before the cache is ready)
     await hydrateSmsCache()
+    if (isStale()) {
+      return
+    }
 
     // Detect fields immediately (cache already hydrated above)
-    await detectExistingFields()
+    await detectExistingFields(isStale)
+    if (isStale()) {
+      return
+    }
 
     // Start observing for dynamic fields (cache guaranteed ready)
     startDynamicDetection()
 
-    // Monitor for field removal
-    const observer = new MutationObserver(() => {
+    // Monitor for field removal. isConnected stays true for a field
+    // inside a shadow root, where document.contains() would report it
+    // as gone and end a healthy session.
+    fieldRemovalObserver?.disconnect()
+    fieldRemovalObserver = new MutationObserver(() => {
       const activeWatch = getActiveWatch()
-      if (activeWatch && !document.contains(activeWatch.getField())) {
+      if (activeWatch && !activeWatch.getField().isConnected) {
         stopActiveWatch()
       }
     })
 
-    observer.observe(document.body, {
+    fieldRemovalObserver.observe(document.body, {
       childList: true,
       subtree: true,
     })
@@ -435,19 +528,31 @@ export function clearProcessedFields(): void {
     passwordlessWatcher = initPasswordlessWatcher()
   }
 
-  // Initialize when DOM is ready
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', initialize)
-  } else {
-    initialize()
-  }
+  /**
+   * Stop everything initialize() started and forget per-field state, so
+   * a later initialize() starts from a clean page.
+   */
+  function teardown(): void {
+    // Invalidate an initialize() or detection batch that is still awaiting.
+    lifecycleGeneration++
+    running = false
 
-  // Clean up on page unload
-  window.addEventListener('beforeunload', () => {
     // Clear URL check timer (prevent memory leak)
     if (urlCheckTimer !== null) {
-      clearInterval(urlCheckTimer)
+      window.clearInterval(urlCheckTimer)
       urlCheckTimer = null
+    }
+
+    // Drop the pending dynamic-detection batch
+    if (dynamicDebounceTimer !== null) {
+      window.clearTimeout(dynamicDebounceTimer)
+      dynamicDebounceTimer = null
+    }
+    pendingFields.clear()
+
+    if (fieldRemovalObserver !== null) {
+      fieldRemovalObserver.disconnect()
+      fieldRemovalObserver = null
     }
 
     // Clean up passwordless watcher (removes listeners)
@@ -458,9 +563,43 @@ export function clearProcessedFields(): void {
 
     detector.stopObserving()
     cancelPendingNotifications()
+
+    // Stopping a session does not call back into this file, so the
+    // watched field is released here.
     const activeWatch = getActiveWatch()
     if (activeWatch) {
-      activeWatch.stop()
+      const watchedField = activeWatch.getField()
+      stopActiveWatch()
+      releaseField(watchedField, detectSplitInputGroup(watchedField)?.inputs ?? [watchedField])
+    }
+
+    // Fields still waiting for their first focus: remove the listeners
+    // and markers so they can be registered again after a restore.
+    for (const [representative, entry] of Array.from(focusGateRegistry.entries())) {
+      releaseField(representative, entry.inputs)
+    }
+    clearProcessedFields()
+    dismissedFields.clear()
+  }
+
+  // Initialize when DOM is ready
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => void initialize(), { once: true })
+  } else {
+    void initialize()
+  }
+
+  // Tear down when the page is hidden for navigation. `pagehide` fires for
+  // a real unload and for entry into the back/forward cache. Unlike
+  // `beforeunload` it cannot be canceled by the page, so InboxKey is never
+  // switched off on a page the user decided to stay on.
+  window.addEventListener('pagehide', teardown)
+
+  // A page restored from the back/forward cache keeps its DOM and this
+  // script's state, but everything was stopped on pagehide. Start again.
+  window.addEventListener('pageshow', (event: Event) => {
+    if ((event as PageTransitionEvent).persisted) {
+      void initialize()
     }
   })
 })() // End of async IIFE

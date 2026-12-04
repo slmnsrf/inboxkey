@@ -823,9 +823,9 @@ describe("WatchSession", () => {
 
     emitDisconnect()
 
-    // After disconnect, session should remain in its current state
-    // isActive checks the completed flag which is only set on completion messages
-    expect(session.isActive()).toBe(true)
+    // The background side is gone, so the session is over.
+    expect(session.isActive()).toBe(false)
+    expect(port.disconnect).toHaveBeenCalled()
   })
 
   it("should set up keepalive timer on start", async () => {
@@ -1059,7 +1059,7 @@ describe("WatchSession", () => {
     )
   })
 
-  it("should default to alnum charset when no hints", async () => {
+  it("should leave the charset open when the field gives no hint", async () => {
     const field = documentRef.createElement("input")
     documentRef.body.appendChild(field)
 
@@ -1069,18 +1069,18 @@ describe("WatchSession", () => {
     const session = new WatchSession(field, detection, { onCodeFound })
     await session.start()
 
-    expect(port.postMessage).toHaveBeenCalledWith(
-      expect.objectContaining({
-        expected: expect.objectContaining({
-          charset: "alnum",
-        }),
-      })
-    )
+    const startMessage = port.postMessage.mock.calls[0][0] as {
+      type: string
+      expected: { length?: number; charset?: string }
+    }
+    expect(startMessage.type).toBe("START_SESSION")
+    expect(startMessage.expected.charset).toBeUndefined()
   })
 
-  it("should use size attribute when maxLength not set", async () => {
+  it("should not treat the size attribute as a code length", async () => {
     const field = documentRef.createElement("input")
-    field.size = 8
+    // 20 is the browser default for size; it says nothing about the code.
+    field.size = 20
     documentRef.body.appendChild(field)
 
     const detection = createDetectionResult(field)
@@ -1089,13 +1089,12 @@ describe("WatchSession", () => {
     const session = new WatchSession(field, detection, { onCodeFound })
     await session.start()
 
-    expect(port.postMessage).toHaveBeenCalledWith(
-      expect.objectContaining({
-        expected: expect.objectContaining({
-          length: 8,
-        }),
-      })
-    )
+    const startMessage = port.postMessage.mock.calls[0][0] as {
+      type: string
+      expected: { length?: number; charset?: string }
+    }
+    expect(startMessage.type).toBe("START_SESSION")
+    expect(startMessage.expected.length).toBeUndefined()
   })
 
   it("should return field and detection result", () => {
@@ -1453,7 +1452,7 @@ describe('deriveExpectedShape for split-input', () => {
     expect(shape.length).toBe(6)
   })
 
-  it('should use maxLength directly for maxLength=2 split group (autofill only supports 1-char-per-box)', () => {
+  it('should multiply cells by maxLength for a maxLength=2 split group', () => {
     const input = document.createElement('input') as unknown as HTMLInputElement
     input.type = 'text'
     input.maxLength = 2
@@ -1461,11 +1460,11 @@ describe('deriveExpectedShape for split-input', () => {
     vi.mocked(detectSplitInputGroup).mockReturnValue({
       inputs: Array.from({ length: 4 }, () => input),
       representative: input,
-      pattern: 'maxlength-1',
+      pattern: 'adjacent-siblings',
     })
 
-    // maxLength=2 is NOT multiplied: autofill writes 1 char per box
+    // 4 cells of 2 characters hold an 8-character code
     const shape = deriveExpectedShape(input)
-    expect(shape.length).toBe(2)
+    expect(shape.length).toBe(8)
   })
 })

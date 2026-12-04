@@ -18,7 +18,7 @@ import { showSessionChip, type ChipHandle } from "./session-chip"
 import { extractDomain, isDomainEnabled } from "@/lib/utils/domain"
 import { StorageFactory } from '@/lib/storage/storage-factory'
 import { findAndClickSubmitButton } from './autofill'
-import { isBlacklisted, addBlacklistedUrl } from "@/lib/utils/blacklist"
+import { isBlacklisted } from "@/lib/utils/blacklist"
 import { detectSplitInputGroup } from "@/lib/detection/split-input-detector"
 import { hasEmailContext } from '@/lib/detection/email-context-guard'
 import { smsFeatureEnabledCache } from '@/lib/detection/sms-feature-cache'
@@ -47,13 +47,30 @@ interface SessionCodeResult {
   timestamp: number
 }
 
+/**
+ * Result of an autofill attempt reported by the session owner.
+ * `'disabled'` means InboxKey is turned off for this site, so the code
+ * must not be filled, copied or announced anywhere.
+ */
+export type AutofillAttemptResult = boolean | 'disabled'
+
 interface WatchSessionCallbacks {
   onCodeFound: (result: SessionCodeResult) => void
   onTimeout?: () => void
+  /**
+   * Called when the session ends without a result: the background
+   * canceled it, the port was lost, or the user dismissed it. Not called
+   * when the owner itself calls stop().
+   */
   onCanceled?: () => void
+  /**
+   * Called before onCanceled when the user dismissed the session with
+   * Escape, so the owner can keep the field quiet for this page view.
+   */
+  onDismissed?: () => void
   onVetoed?: () => void  // Called when a pre-flight guardrail blocks session start
   onSessionStarted?: (sessionId: string) => void
-  onAutofill?: (result: SessionCodeResult, field: HTMLInputElement) => Promise<boolean>
+  onAutofill?: (result: SessionCodeResult, field: HTMLInputElement) => Promise<AutofillAttemptResult>
   onCodeHandled?: () => void
 }
 
@@ -65,6 +82,12 @@ interface ExpectedShape {
 const KEEPALIVE_INTERVAL_MS = 8000
 
 /**
+ * The "extension was updated" toast is shown at most once per page. Every
+ * later connection attempt fails the same way until the page is reloaded.
+ */
+let contextLostNotified = false
+
+/**
  * Active watch session managed in the content script.
  */
 export class WatchSession {
@@ -72,7 +95,15 @@ export class WatchSession {
   private sessionId: string | null = null
   private keepAliveTimer: number | null = null
   private completed = false
+  /** Set once start() has been entered, so it never runs twice. */
+  private started = false
+  /** Set by stop(). start() checks it after every await. */
+  private stopped = false
   private chipHandle: ChipHandle | null = null
+  /** True once the chip shows a result state that dismisses itself. */
+  private chipSettled = false
+  /** True while the toolbar badge shows this session as listening. */
+  private badgeListening = false
   /**
    * Phase 2 — when true, SESSION_STARTED skips creating the listening
    * chip. The chip is created lazily on SESSION_CODE_FOUND if a code
@@ -96,14 +127,16 @@ export class WatchSession {
    * Start the watch session and open a keep-alive Port to the background worker.
    */
   async start(): Promise<void> {
-    if (this.port) {
+    if (this.started || this.stopped) {
       debugLog("[WatchSession] Session already started")
       return
     }
+    this.started = true
 
     // Check if URL is blacklisted (before domain check)
     const currentUrl = window.location.href
     const blacklisted = await isBlacklisted(currentUrl)
+    if (this.stopped) return
     if (blacklisted) {
       console.log("[WatchSession] URL is blacklisted, skipping watch session")
       this.callbacks.onVetoed?.()
@@ -114,6 +147,7 @@ export class WatchSession {
     const domain = extractDomain(currentUrl)
     if (domain) {
       const enabled = await isDomainEnabled(domain)
+      if (this.stopped) return
       if (!enabled) {
         console.log("[WatchSession] Domain is disabled, skipping watch session")
         this.callbacks.onVetoed?.()
@@ -129,7 +163,9 @@ export class WatchSession {
     // Google Messages cannot surface Google's own SMS codes in the web app.
     try {
       const guardStorage = await StorageFactory.create()
+      if (this.stopped) return
       const mailboxes = await guardStorage.getMailboxes()
+      if (this.stopped) return
       if (mailboxes.length === 0) {
         console.log("[WatchSession] No mailboxes connected, skipping watch session")
         this.callbacks.onVetoed?.()
@@ -143,6 +179,7 @@ export class WatchSession {
     } catch (error) {
       console.log("[WatchSession] Failed to check mailboxes, proceeding (failure-open):", error)
     }
+    if (this.stopped) return
 
     // GUARDRAIL 3: Email context check
     // Bypass for OTP autocomplete. Split-input alone is not enough:
@@ -228,13 +265,17 @@ export class WatchSession {
       debugLog("[WatchSession] Failed to connect to background:", error)
       debugLog("[WatchSession] Extension context invalidated. Please refresh the page.")
 
-      // Show user notification
-      showNotification({
-        title: "Extension Updated",
-        message: "Please refresh the page to use InboxKey",
-        type: "info",
-        duration: 10000,
-      })
+      // Tell the user once. The session stays registered as the active
+      // watch so the same field is not retried until the page reloads.
+      if (!contextLostNotified) {
+        contextLostNotified = true
+        showNotification({
+          title: t('toast_extension_updated_title'),
+          message: t('toast_extension_updated_message'),
+          type: "info",
+          duration: 10000,
+        })
+      }
 
       return
     }
@@ -246,7 +287,10 @@ export class WatchSession {
 
     // Load timeout setting
     const storage = await StorageFactory.create()
+    if (this.stopped) return
     const settings = await storage.getSettings()
+    // stop() has already closed the port; nothing was started in the background.
+    if (this.stopped || !this.port) return
     const timeoutSeconds = settings.sessionTimeoutSeconds ?? 60
 
     try {
@@ -275,18 +319,39 @@ export class WatchSession {
   }
 
   /**
-   * Stop the active watch session.
+   * Stop the watch session. Safe to call at any point, including while
+   * start() is still running its checks. Owner callbacks are not invoked:
+   * the caller decided to stop, typically because another field took over,
+   * and calling back would let two fields keep replacing each other.
    */
   stop(): void {
-    if (!this.port) {
-      return
-    }
+    this.stopped = true
 
-    if (this.sessionId) {
-      this.port.postMessage({ type: "STOP_SESSION" })
+    if (this.port && this.sessionId) {
+      try {
+        this.port.postMessage({ type: "STOP_SESSION" })
+      } catch {
+        // Port already closed; the background cancels on disconnect.
+      }
     }
 
     this.cleanup()
+  }
+
+  /**
+   * End the session at the user's request (Escape on the watched field).
+   * Only this session is dismissed. Nothing is stored, so the page stays
+   * eligible for later sessions, and the owner is told through onCanceled
+   * so it can release the field.
+   */
+  private dismiss(): void {
+    if (this.completed || this.stopped) {
+      return
+    }
+
+    this.stop()
+    this.callbacks.onDismissed?.()
+    this.callbacks.onCanceled?.()
   }
 
   /**
@@ -334,19 +399,15 @@ export class WatchSession {
           chipTimeout = settings.sessionTimeoutSeconds ?? 60
         }
 
+        // The session may have ended while the timeout was being loaded.
+        if (!this.port) return
+
         // Phase 2: cache chip parameters for lazy creation in
         // SESSION_CODE_FOUND when listening was suppressed.
         this.chipTimeoutSeconds = chipTimeout
         this.chipCloseHandler = async () => {
-          console.log('[WatchSession] User closed session chip, adding URL to blacklist')
-          const currentUrl = window.location.href
-          const result = await addBlacklistedUrl(currentUrl)
-          if (result.success) {
-            console.log('[WatchSession] URL successfully blacklisted:', currentUrl)
-          } else {
-            debugLog('[WatchSession] Failed to blacklist URL:', result.errorMessage)
-          }
-          this.stop()
+          console.log('[WatchSession] Session dismissed from the field')
+          this.dismiss()
         }
 
         // Phase 2: skip listening UI for unknown-channel email-only
@@ -354,11 +415,17 @@ export class WatchSession {
         // the strict-affinity gate passes. For positive-evidence and
         // SMS / hybrid / GM-bypass sessions, show the listening chip.
         if (!this.suppressListeningChip) {
-          this.chipHandle = await showSessionChip(
+          const handle = await showSessionChip(
             this.field,
             chipTimeout,
             { onClose: this.chipCloseHandler }
           )
+          if (!this.port) {
+            // The session ended while the chip was being created.
+            handle.hide()
+            return
+          }
+          this.chipHandle = handle
         }
         this.updateBadge('listening')
 
@@ -382,18 +449,6 @@ export class WatchSession {
 
         this.completed = true
 
-        // Phase 2: lazy-create the chip if listening was suppressed.
-        // The chip starts in 'listening' state and is updated to 'filled'
-        // by tryAutofill — a brief flash is acceptable for the rare case
-        // of an unknown-channel session that survived the gate.
-        if (!this.chipHandle && this.suppressListeningChip && this.chipCloseHandler) {
-          this.chipHandle = await showSessionChip(
-            this.field,
-            this.chipTimeoutSeconds,
-            { onClose: this.chipCloseHandler }
-          )
-        }
-
         // Try to autofill if callback provided
         if (this.callbacks.onAutofill) {
           this.handleCodeFoundWithAutofill(payload.code)
@@ -401,8 +456,12 @@ export class WatchSession {
               debugLog("[WatchSession] Autofill error:", error)
             })
             .finally(() => {
-              this.callbacks.onCodeHandled?.()
-              this.cleanup()
+              try {
+                this.callbacks.onCodeHandled?.()
+              } finally {
+                // Also removes a chip that never reached a result state.
+                this.cleanup()
+              }
             })
         } else {
           // Legacy path: just call onCodeFound
@@ -420,9 +479,7 @@ export class WatchSession {
         this.completed = true
 
         // V2: Update chip to timeout state and set badge to "no code"
-        if (this.chipHandle) {
-          this.chipHandle.update("timeout")
-        }
+        this.settleChip("timeout")
         this.updateBadge('no-code')
 
         this.callbacks.onTimeout?.()
@@ -447,7 +504,40 @@ export class WatchSession {
 
   private handlePortDisconnect = (): void => {
     debugLog("[WatchSession] Port disconnected")
+    // Our own cleanup() removes this listener before disconnecting, so
+    // reaching this point means the background side went away.
+    const interrupted = !this.completed && !this.stopped
     this.cleanup()
+
+    if (interrupted) {
+      // Report it like a cancellation so the owner releases the field and
+      // a later focus or page change can start a fresh session.
+      this.completed = true
+      this.callbacks.onCanceled?.()
+    }
+  }
+
+  /**
+   * @returns false when InboxKey has been turned off for the current site.
+   */
+  private async isSiteEnabled(): Promise<boolean> {
+    const domain = extractDomain(window.location.href)
+    return domain ? isDomainEnabled(domain) : true
+  }
+
+  /** Move the chip to a result state. Result states dismiss themselves. */
+  private settleChip(state: 'filled' | 'copied' | 'timeout'): void {
+    if (!this.chipHandle) {
+      return
+    }
+    this.chipHandle.update(state)
+    this.chipSettled = true
+  }
+
+  /** Remove the chip immediately, without showing a result state. */
+  private hideChip(): void {
+    this.chipHandle?.hide()
+    this.chipHandle = null
   }
 
   /**
@@ -456,10 +546,7 @@ export class WatchSession {
   private async handleCodeFoundWithAutofill(
     codeResult: SessionCodeResult
   ): Promise<void> {
-    console.log("[WatchSession] Code found, attempting autofill (redacted)")
-
-    // Always call onCodeFound callback first
-    this.callbacks.onCodeFound(codeResult)
+    console.log("[WatchSession] Code found (redacted)")
 
     // Check automation level from settings
     let automationLevel: string = 'autofill'
@@ -471,6 +558,30 @@ export class WatchSession {
     }
 
     console.log(`[WatchSession] Automation level: ${automationLevel}`)
+
+    // Settings can change while a session is running. In manual mode, or
+    // once the site has been disabled, the code must not reach the page in
+    // any form: no fill, no clipboard, no toast, no chip. The code remains
+    // available in the popup.
+    if (automationLevel === 'manual' || !(await this.isSiteEnabled())) {
+      console.log("[WatchSession] Manual mode or disabled site - leaving the page untouched")
+      this.hideChip()
+      return
+    }
+
+    // Phase 2: lazy-create the chip if listening was suppressed.
+    // The chip starts in 'listening' state and is updated to 'filled'
+    // by tryAutofill. A brief flash is acceptable for the rare case
+    // of an unknown-channel session that survived the gate.
+    if (!this.chipHandle && this.suppressListeningChip && this.chipCloseHandler) {
+      this.chipHandle = await showSessionChip(
+        this.field,
+        this.chipTimeoutSeconds,
+        { onClose: this.chipCloseHandler }
+      )
+    }
+
+    this.callbacks.onCodeFound(codeResult)
 
     let effectiveAutomationLevel = automationLevel
     if (automationLevel === 'full-automation') {
@@ -495,13 +606,19 @@ export class WatchSession {
     }
 
     // Try to autofill (for 'autofill' and 'full-automation' modes)
-    const autofilled = await this.tryAutofill(codeResult)
+    const outcome = await this.tryAutofill(codeResult)
 
-    if (autofilled && effectiveAutomationLevel === 'full-automation') {
+    if (outcome === 'disabled') {
+      // The site was disabled between the check above and the fill.
+      this.hideChip()
+      return
+    }
+
+    if (outcome === 'filled' && effectiveAutomationLevel === 'full-automation') {
       // Full automation: try to click submit button
       console.log("[WatchSession] Full automation - attempting auto-submit")
       await this.tryAutoSubmit()
-    } else if (!autofilled) {
+    } else if (outcome === 'failed') {
       // If autofill failed, use fallback
       await this.handleAutofillFailure(codeResult)
       // Silent Chrome notification (visible even if user is on another tab)
@@ -514,30 +631,37 @@ export class WatchSession {
 
   /**
    * Try to autofill the code into the field
-   * @returns true if successful, false if field is not fillable
+   * @returns 'filled' on success, 'failed' if the field is not fillable,
+   *          'disabled' if InboxKey is turned off for this site
    */
-  private async tryAutofill(codeResult: SessionCodeResult): Promise<boolean> {
+  private async tryAutofill(
+    codeResult: SessionCodeResult
+  ): Promise<'filled' | 'failed' | 'disabled'> {
     if (!this.callbacks.onAutofill) {
-      return false
+      return 'failed'
     }
 
     try {
-      const success = await this.callbacks.onAutofill(codeResult, this.field)
-      if (success) {
+      const result = await this.callbacks.onAutofill(codeResult, this.field)
+      if (result === 'disabled') {
+        console.log("[WatchSession] Site is disabled, nothing was filled")
+        return 'disabled'
+      }
+
+      if (result === true) {
         console.log("[WatchSession] Autofill successful")
 
         // V3: Show green shimmer success state (auto-dismiss handles cleanup)
-        if (this.chipHandle) {
-          this.chipHandle.update('filled')
-        }
+        this.settleChip('filled')
         this.updateBadge('success')
-      } else {
-        console.log("[WatchSession] Autofill failed or field not available")
+        return 'filled'
       }
-      return success
+
+      console.log("[WatchSession] Autofill failed or field not available")
+      return 'failed'
     } catch (error) {
       debugLog("[WatchSession] Autofill error:", error)
-      return false
+      return 'failed'
     }
   }
 
@@ -579,13 +703,11 @@ export class WatchSession {
       await navigator.clipboard.writeText(codeResult.code)
 
       // V2: Update chip to "copied" state
-      if (this.chipHandle) {
-        this.chipHandle.update("copied")
-      }
+      this.settleChip("copied")
 
       // Show success notification with clipboard copy. The OTP value is
       // interpolated into the title so the user can read the code at a
-      // glance and paste with confidence -- 12s default + a "×" close
+      // glance and paste with confidence. The 12s default and the close
       // button keep the toast forgiving for slow paste flows without
       // turning into a nag.
       showNotification({
@@ -598,10 +720,13 @@ export class WatchSession {
     } catch (clipboardError) {
       debugLog("[WatchSession] Clipboard copy failed:", clipboardError)
 
+      // Nothing was filled or copied, so the chip has no result to show.
+      this.hideChip()
+
       // Even if clipboard fails, show notification with code
       showNotification({
-        title: `Code: ${codeResult.code}`,
-        message: "Please copy this code manually",
+        title: t('toast_code_manual_copy_title', codeResult.code),
+        message: t('toast_code_manual_copy_hint'),
         type: "info",
         duration: 7000, // Show longer since user needs to manually copy
       })
@@ -612,12 +737,19 @@ export class WatchSession {
    * Update badge state via background script
    */
   private updateBadge(state: 'listening' | 'success' | 'no-code' | 'clear'): void {
-    chrome.runtime.sendMessage({
-      type: 'UPDATE_BADGE',
-      state
-    }).catch((error) => {
+    this.badgeListening = state === 'listening'
+
+    try {
+      chrome.runtime.sendMessage({
+        type: 'UPDATE_BADGE',
+        state
+      }).catch((error) => {
+        console.log('[WatchSession] Failed to update badge:', error)
+      })
+    } catch (error) {
+      // sendMessage throws synchronously once the extension context is gone.
       console.log('[WatchSession] Failed to update badge:', error)
-    })
+    }
   }
 
   private cleanup(): void {
@@ -642,15 +774,19 @@ export class WatchSession {
 
     // V2: Clean up chip and badge
     if (this.chipHandle) {
-      // Don't hide immediately if showing success/error states (let auto-dismiss handle it)
-      // Only explicitly hide for canceled/stopped sessions
-      if (!this.completed) {
+      // A chip showing a result state (filled, copied, timeout) dismisses
+      // itself. One that is still "listening" has nothing left to wait for
+      // and is removed now, whatever ended the session.
+      if (!this.chipSettled) {
         this.chipHandle.hide()
-        this.updateBadge('clear') // Clear badge for canceled sessions
       }
       this.chipHandle = null
     }
-    // Note: For completed sessions (filled/timeout), badge is left visible briefly to provide feedback
+    // The same rule for the toolbar badge: success and no-code states are
+    // left visible briefly as feedback, a listening badge is cleared.
+    if (this.badgeListening) {
+      this.updateBadge('clear')
+    }
 
     this.port = null
     this.sessionId = null
@@ -698,7 +834,8 @@ export function isShadowReplacement(
   newField: HTMLInputElement
 ): boolean {
   if (oldField === newField) return false
-  if (!document.contains(oldField) || !document.contains(newField)) return false
+  // isConnected also covers inputs rendered inside a shadow root.
+  if (!oldField.isConnected || !newField.isConnected) return false
   if (!isPotentiallyShadowed(oldField)) return false
   // Guard: oldField must NOT itself be part of a visible split group
   // (prevents small split cell from being mistaken for a shadow).
@@ -782,7 +919,32 @@ export function isFieldWatched(field: HTMLInputElement): boolean {
 }
 
 /**
+ * A `pattern` that starts with a digit class: `[0-9]{6}`, `\d*`, `^\d{6}$`,
+ * `([0-9]{3})-?([0-9]{3})`.
+ */
+const DIGIT_CLASS_PATTERN = /^\^?\(?(?:\[0-9\]|\[\\d\]|\\d)/
+
+/**
+ * A `pattern` that explicitly admits letters: a letter range inside a
+ * character class (`[A-Z0-9]`, `[a-f]`), `\w`, or a Unicode letter class.
+ */
+const LETTER_CLASS_PATTERN = /\[[^\]]*[A-Za-z]-[A-Za-z][^\]]*\]|\\w|\\p\{L/
+
+/**
+ * The maxLength shared by every cell of a split group, or null when the
+ * cells differ (asymmetric leader) or declare none.
+ */
+function sharedCellMaxLength(cells: HTMLInputElement[]): number | null {
+  const first = cells[0].maxLength
+  if (!first || first < 1) return null
+  return cells.every(cell => cell.maxLength === first) ? first : null
+}
+
+/**
  * Derive expected code shape information from an input element.
+ *
+ * Both fields are hints for the extractor and stay undefined unless the
+ * markup states them. A guessed length or charset would hide valid codes.
  */
 export function deriveExpectedShape(field: HTMLInputElement): ExpectedShape {
   const expected: ExpectedShape = {}
@@ -790,38 +952,49 @@ export function deriveExpectedShape(field: HTMLInputElement): ExpectedShape {
   // Check if field belongs to a split-input group FIRST,
   // before interpreting maxLength (which may be per-box, not total)
   const group = detectSplitInputGroup(field)
-  const groupSize = group && group.inputs.length > 1 ? group.inputs.length : 1
+  const cells = group && group.inputs.length > 1 ? group.inputs : null
+  const groupSize = cells ? cells.length : 1
+  const cellMaxLength = cells ? sharedCellMaxLength(cells) : null
 
-  if (field.maxLength && field.maxLength > 0) {
-    if (field.maxLength === 1 && groupSize > 1) {
-      // Per-box maxLength=1 in a split group: total code length = group size
+  if (cellMaxLength !== null && cellMaxLength > 1 && cellMaxLength !== groupSize) {
+    // Every box takes the same number of characters, more than one:
+    // e.g. 4 inputs with maxLength=2 hold an 8-character code.
+    // Boxes whose maxLength equals the box count are the exception: that
+    // is the paste-friendly convention (each box accepts the whole code),
+    // so the code is still one character per box and is handled below.
+    expected.length = groupSize * cellMaxLength
+  } else if (field.maxLength && field.maxLength > 0) {
+    if ((field.maxLength === 1 || cellMaxLength !== null) && groupSize > 1) {
+      // One character per box: total code length = group size
       // e.g., maxLength=1, 6 inputs -> expected length = 6
-      // Only maxLength=1 is supported because autofill writes one char per box
       expected.length = groupSize
     } else {
-      // Single field or large maxLength: use directly
+      // Single field, or the leader of an asymmetric group: use directly
       expected.length = field.maxLength
     }
   } else if (groupSize > 1) {
     // Split group with unset maxLength (e.g., Microsoft codeEntry-0..5)
     expected.length = groupSize
-  } else if (field.size && field.size > 0) {
-    expected.length = field.size
   }
+  // No fallback to `size`: it is a display width (browser default 20),
+  // not a statement about the code.
 
-  const inputMode = field.inputMode?.toLowerCase()
+  // The attribute is read as well because not every DOM implementation
+  // reflects it on the inputMode property.
+  const inputMode = (field.inputMode || field.getAttribute("inputmode") || "").toLowerCase()
   const type = field.type?.toLowerCase()
-  const pattern = field.pattern
+  const pattern = field.getAttribute("pattern") ?? ""
+  const patternAllowsLetters = LETTER_CLASS_PATTERN.test(pattern)
 
   if (
     inputMode === "numeric" ||
     inputMode === "tel" ||
     type === "number" ||
     type === "tel" ||
-    /^\d+$/.test(pattern)
+    (DIGIT_CLASS_PATTERN.test(pattern) && !patternAllowsLetters)
   ) {
     expected.charset = "digits"
-  } else {
+  } else if (patternAllowsLetters) {
     expected.charset = "alnum"
   }
 

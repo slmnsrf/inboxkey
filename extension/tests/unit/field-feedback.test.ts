@@ -427,14 +427,19 @@ describe('disabled chip setting', () => {
 // ─── Test 8: Escape key dismiss ─────────────────────────────────────────────
 
 describe('Escape key dismissal', () => {
-  it('fires onClose callback when Escape is pressed', async () => {
+  const pressKey = (target: EventTarget, key: string): void => {
+    target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, composed: true }))
+  }
+
+  it('fires onClose callback when Escape is pressed in the watched field', async () => {
     const onClose = vi.fn()
     const field = document.createElement('input')
     document.body.appendChild(field)
 
     await showFieldFeedback(field, { onClose })
 
-    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    field.focus()
+    pressKey(field, 'Escape')
 
     expect(onClose).toHaveBeenCalledOnce()
   })
@@ -446,9 +451,82 @@ describe('Escape key dismissal', () => {
 
     await showFieldFeedback(field, { onClose })
 
-    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))
+    field.focus()
+    pressKey(field, 'Enter')
 
     expect(onClose).not.toHaveBeenCalled()
+  })
+
+  it('does NOT fire onClose when Escape is pressed with no field focused', async () => {
+    const onClose = vi.fn()
+    const field = document.createElement('input')
+    document.body.appendChild(field)
+
+    await showFieldFeedback(field, { onClose })
+
+    pressKey(document, 'Escape')
+
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
+  it('does NOT fire onClose when Escape is pressed in another field', async () => {
+    const onClose = vi.fn()
+    const field = document.createElement('input')
+    const search = document.createElement('input')
+    document.body.appendChild(field)
+    document.body.appendChild(search)
+
+    await showFieldFeedback(field, { onClose })
+
+    search.focus()
+    pressKey(search, 'Escape')
+
+    expect(onClose).not.toHaveBeenCalled()
+    // The indicator stays: only the watched field can dismiss it.
+    expect(document.querySelector('inboxkey-overlay')).not.toBeNull()
+  })
+
+  it('fires onClose when the watched field lives in a shadow root', async () => {
+    const onClose = vi.fn()
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const shadow = host.attachShadow({ mode: 'open' })
+    const field = document.createElement('input')
+    shadow.appendChild(field)
+
+    await showFieldFeedback(field, { onClose })
+
+    field.focus()
+    pressKey(field, 'Escape')
+
+    expect(onClose).toHaveBeenCalledOnce()
+  })
+
+  it('fires onClose once from any cell of a split group', async () => {
+    const onClose = vi.fn()
+    const container = document.createElement('div')
+    const inputs: HTMLInputElement[] = []
+    for (let i = 0; i < 4; i++) {
+      const input = document.createElement('input')
+      input.maxLength = 1
+      container.appendChild(input)
+      inputs.push(input)
+    }
+    const outside = document.createElement('input')
+    document.body.appendChild(container)
+    document.body.appendChild(outside)
+
+    ;(detectSplitInputGroup as any).mockReturnValue({ inputs })
+
+    await showFieldFeedback(inputs[0], { onClose })
+
+    outside.focus()
+    pressKey(outside, 'Escape')
+    expect(onClose).not.toHaveBeenCalled()
+
+    inputs[2].focus()
+    pressKey(inputs[2], 'Escape')
+    expect(onClose).toHaveBeenCalledOnce()
   })
 })
 
