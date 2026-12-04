@@ -55,6 +55,16 @@ describe('letter-only tokens', () => {
       expect(codes('Your GITHUB verification code: 482913', six)).toEqual(['482913'])
     })
 
+    it('prefers the code with digits when both stand in one sentence', () => {
+      expect(codes('Security code: PLEASE, enter 482913 to sign in.', six)).toEqual(['482913'])
+      expect(
+        codes('You selected MOBILE as your OTP delivery method. Enter 482913 to sign in.', six)
+      ).toEqual(['482913'])
+      // A number in another sentence does not displace a stated letter code.
+      expect(codes('YOUR VERIFICATION CODE: RJKWMW' + NL + 'Customer ID: 482913.', six)[0]).toBe('RJKWMW')
+      expect(codes('認証コード：RJKWMW' + NL + 'Customer ID: 482913.', six)[0]).toBe('RJKWMW')
+    })
+
     it('rejects a button label under the code', () => {
       expect(codes('Your verification code is 482913' + NL + 'VERIFY', six)).toEqual(['482913'])
       expect(codes('Your verification code: 482913' + NL + NL + 'SUBMIT' + NL + 'CANCEL', six)).toEqual(['482913'])
@@ -87,6 +97,9 @@ describe('letter-only tokens', () => {
         'Your verification code (RJKWMW) expires in 10 minutes.',
         'Verification code - RJKWMW',
         'RJKWMW' + NL + 'is your verification code',
+        'YOUR VERIFICATION CODE: RJKWMW',
+        'Your verification code is [RJKWMW].',
+        '認証コード：RJKWMW',
       ]
       for (const text of stated) {
         expect(codes(text, six), text).toEqual(['RJKWMW'])

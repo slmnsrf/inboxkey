@@ -152,9 +152,26 @@ export function extractOTPs(input: string, opts: OTPExtractOptions = {}): OTPCan
     allowedNumericLengths: opts.allowedNumericLengths,
   })
 
-  const viableCandidates = rawCandidates
+  const plausibleCandidates = rawCandidates
     .filter(c => isPlausibleOtpCandidate(text, c))
     .filter(c => !usesWeakKeywords || hasWeakOtpCandidateSupport(text, c, opts))
+
+  // "Security code: PLEASE, enter 482913 to sign in." A capitalised word
+  // and a code with digits of the same length in one sentence: the one
+  // with digits is the code. A number in another sentence ("Customer ID:
+  // 482913.") says nothing about the word.
+  const viableCandidates = allowAlphaOnly
+    ? plausibleCandidates
+    : plausibleCandidates.filter(
+        c =>
+          /\d/.test(c.code) ||
+          !plausibleCandidates.some(
+            other =>
+              /\d/.test(other.code) &&
+              other.code.length === c.code.length &&
+              inSameSentence(text, c, other)
+          )
+      )
   if (viableCandidates.length === 0) return []
 
   // Score each candidate with context signals. The subject counts when
@@ -737,7 +754,7 @@ const ANNOUNCING_KEYWORD_SCANS: ReadonlyArray<RegExp> = [CODE_KEYWORDS_MATCHER, 
  * no such introduction and does not match.
  */
 const ANNOUNCEMENT_GAP =
-  /^(?:[\s,]*[\p{L}\p{N}'’-]+){0,3}?\s*(?:[:=]|\s[-–—]|(?<![\p{L}\p{N}])(?:is|ist|lautet|est|es|e|er|ar|jest|je)\s*[:=]?)\s*$/iu
+  /^(?:[\s,]*[\p{L}\p{N}'’-]+){0,3}?\s*(?:[:=：]|\s[-–—]|(?<![\p{L}\p{N}])(?:is|ist|lautet|est|es|e|er|ar|jest|je)\s*[:=：]?)\s*$/iu
 
 /**
  * How the text before a token announces it as a code:
@@ -747,7 +764,7 @@ const ANNOUNCEMENT_GAP =
  */
 function codeAnnouncement(before: string): 'adjacent' | 'stated' | null {
   // An opening quote or bracket belongs to the value, not to the wording.
-  const normalized = normalizeKeywordText(before.replace(/[("'“‘«]$/u, ''))
+  const normalized = normalizeKeywordText(before.replace(/[(\["'“‘«「【]$/u, ''))
   let keywordEnd = -1
   for (const scan of ANNOUNCING_KEYWORD_SCANS) {
     for (const m of normalized.matchAll(scan)) {
@@ -768,7 +785,7 @@ function codeAnnouncement(before: string): 'adjacent' | 'stated' | null {
  * of the line follows, not another word. A space before the punctuation
  * is allowed, as removing markup around a code leaves one ("RJKWMW .").
  */
-const ENDS_STATEMENT = /^[ \t]*[)"'”’»]?(?:[.!,;](?:[ \t\n]|$)|[ \t]*(?:\n|$))/
+const ENDS_STATEMENT = /^[ \t]*[)\]"'”’»」】]?(?:[.!,;](?:[ \t\n]|$)|[ \t]*(?:\n|$))/
 
 /**
  * A letter-only token is a code only when the email presents it as one.
@@ -797,24 +814,39 @@ function isAnchoredAlphaCode(text: string, at: number, raw: string, length: numb
   const lineStart = text.lastIndexOf('\n', at - 1) + 1
   const nextBreak = text.indexOf('\n', end)
   const line = text.slice(lineStart, nextBreak === -1 ? text.length : nextBreak)
-  // A shouted line proves nothing about a capitalised word ("YOUR LOGIN
-  // CODE IS LISTED BELOW"). A short label in capitals is a different
-  // thing and common ("OTP: RJKWMW", "VERIFICATION CODE: RJKWMW").
-  const others = line.slice(0, at - lineStart) + line.slice(end - lineStart)
+  const lead = line.slice(0, at - lineStart)
+  // A shouted sentence proves nothing about a capitalised word ("YOUR
+  // VERIFICATION CODE IS LISTED."). A label in capitals that ends in a
+  // colon is a different thing and common ("OTP: RJKWMW", "YOUR
+  // VERIFICATION CODE: RJKWMW").
+  const others = lead + line.slice(end - lineStart)
   const otherWords = others.match(/\p{L}{2,}/gu) ?? []
-  if (otherWords.length >= 3 && !/\p{Ll}/u.test(others)) return false
+  const afterLabel = /[:=：]\s*[(\["'“‘«「【]?$/u.test(lead)
+  if (otherWords.length >= 3 && !/\p{Ll}/u.test(others) && !afterLabel) return false
 
   const announcement = codeAnnouncement(text.slice(Math.max(0, at - 64), at))
   if (announcement === 'adjacent') return true
   // A value set in quotes or brackets is delimited by them.
-  const wrapped = /[("'“‘«]$/u.test(text.slice(Math.max(0, at - 1), at)) && /^[)"'”’»]/u.test(text.slice(end, end + 1))
+  const wrapped =
+    /[(\["'“‘«「【]$/u.test(text.slice(Math.max(0, at - 1), at)) &&
+    /^[)\]"'”’»」】]/u.test(text.slice(end, end + 1))
   if (announcement === 'stated' && (wrapped || ENDS_STATEMENT.test(text.slice(end)))) return true
 
-  // Code first: "RJKWMW is your Acme verification code", "Enter RJKWMW
-  // as your verification code". The wording may continue on the next line.
+  // Code first. Opening the line: "RJKWMW is your Acme verification
+  // code" (the wording may continue on the next line). After an
+  // instruction: "Enter RJKWMW as your verification code". A sentence
+  // such as "You selected MOBILE as your OTP delivery method" is neither.
   const after = text.slice(end, end + 64)
+  const opensLine = !/\p{L}/u.test(lead)
+  const afterInstruction = /(?:^|[^\p{L}])(?:enter|use|type|input)\s+$/iu.test(lead)
+  const codeFirst = opensLine
+    ? /^\s+(?:is|ist|est|es)\s+(?:your|ihr|dein|votre|ton|tu|su)\s/i
+    : afterInstruction
+      ? /^\s+as\s+your\s/i
+      : null
   return (
-    /^\s+(?:is|as|ist|est|es)\s+(?:your|ihr|dein|votre|ton|tu|su)\s/i.test(after) &&
+    codeFirst !== null &&
+    codeFirst.test(after) &&
     ANNOUNCING_KEYWORD_SCANS.some(scan => normalizeKeywordText(after).search(new RegExp(scan.source, 'iu')) >= 0)
   )
 }
@@ -1192,6 +1224,12 @@ function candidateSentence(text: string, c: InternalCandidate): string {
   const head = before.split(/[.!?]\s|\n/).pop() ?? ''
   const tail = after.split(/[.!?](?:\s|$)|\n/)[0] ?? ''
   return head + text.slice(c.start, c.end) + tail
+}
+
+/** True when no sentence or line break lies between the two candidates. */
+function inSameSentence(text: string, a: InternalCandidate, b: InternalCandidate): boolean {
+  const [first, second] = a.start <= b.start ? [a, b] : [b, a]
+  return !/[.!?]\s|\n/.test(text.slice(first.end, second.start))
 }
 
 function isSoftwareCodeContext(around: string): boolean {
