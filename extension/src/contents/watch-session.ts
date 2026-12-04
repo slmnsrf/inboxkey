@@ -647,6 +647,7 @@ export class WatchSession {
     } else if (outcome === 'failed') {
       // If autofill failed, use fallback
       await this.handleAutofillFailure(codeResult)
+      if (this.stopped) return
       // Silent Chrome notification (visible even if user is on another tab)
       chrome.runtime.sendMessage({
         type: 'SHOW_CODE_NOTIFICATION',
@@ -729,6 +730,9 @@ export class WatchSession {
     try {
       // Try to copy to clipboard
       await navigator.clipboard.writeText(codeResult.code)
+
+      // Stopped while the clipboard was being written: show nothing.
+      if (this.stopped) return
 
       // V2: Update chip to "copied" state
       this.settleChip("copied")

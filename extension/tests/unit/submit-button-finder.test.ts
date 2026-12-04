@@ -285,6 +285,8 @@ describe('Submit Button Finder', () => {
         'Send code again',
         'Send a new verification code',
         'Send code',
+        'Send verification code',
+        'Send a verification code',
         'Try again',
       ]) {
         document.body.innerHTML = ''

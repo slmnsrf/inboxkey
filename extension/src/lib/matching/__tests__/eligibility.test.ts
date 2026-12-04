@@ -94,6 +94,14 @@ describe("isStrictDomainMatch", () => {
       expect(isStrictDomainMatch("accounts.google.com", "google.com")).toBe(true)
     })
 
+    it("treats a host written with the trailing root dot as the same host", () => {
+      expect(isStrictDomainMatch("docs.google.com.", "google.com")).toBe(false)
+      expect(isStrictDomainMatch("DOCS.GOOGLE.COM.", "google.com")).toBe(false)
+      expect(isStrictDomainMatch("tenant.workers.dev.", "workers.dev")).toBe(false)
+      expect(isStrictDomainMatch("victim.github.io.", "github.io")).toBe(false)
+      expect(isStrictDomainMatch("accounts.google.com.", "google.com")).toBe(true)
+    })
+
     it("keeps pages on an organisation's own subdomains eligible", () => {
       expect(isStrictDomainMatch("login.example.com", "example.com")).toBe(true)
       expect(isStrictDomainMatch("acme.my.salesforce.com", "salesforce.com")).toBe(true)

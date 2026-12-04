@@ -50,11 +50,14 @@ describe('letter-only tokens', () => {
 
     it('rejects a capitalised word in a sentence about the code', () => {
       expect(codes('Your verification code request is DENIED', six)).toEqual([])
+      expect(codes('Your verification code request: DENIED.', six)).toEqual([])
+      expect(codes('Verification code status: CLOSED', six)).toEqual([])
       expect(codes('Your verification code has expired. Status is CLOSED', six)).toEqual([])
     })
 
     it('accepts one short linking word before a colon', () => {
       expect(codes('Ihr Code lautet: RJKWMW', six)).toEqual(['RJKWMW'])
+      expect(codes('Votre code est : RJKWMW', six)).toEqual(['RJKWMW'])
     })
 
     it('rejects a capitalised word on a line written entirely in capitals', () => {

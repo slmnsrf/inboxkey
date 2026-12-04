@@ -725,11 +725,13 @@ const CODE_KEYWORD_SCAN = new RegExp(
 
 /**
  * What may stand between the keyword and the value it announces: "is",
- * a colon or equals sign, or one short word followed by a colon
- * ("lautet:", "est :"). Anything longer is a sentence about the code
- * ("code request is DENIED"), not a statement of it.
+ * a colon or equals sign, or a linking word followed by a colon
+ * ("lautet:", "est :"). Anything else is a sentence about the code
+ * ("code request is DENIED", "code request: DENIED"), not a statement
+ * of it. The words are listed without accents, as the text is compared
+ * after accents have been removed.
  */
-const ANNOUNCEMENT_GAP = /^\s*(?:is|[:=]|\p{L}{1,7}\s*[:=])\s*$/iu
+const ANNOUNCEMENT_GAP = /^\s*(?:is|[:=]|(?:is|ist|lautet|est|es|e|er|ar|jest)\s*[:=])\s*$/iu
 
 /** True when the text ends with a code keyword directly announcing a value. */
 function endsWithCodeAnnouncement(before: string): boolean {

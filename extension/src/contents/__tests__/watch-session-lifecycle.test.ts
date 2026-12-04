@@ -667,6 +667,33 @@ describe('WatchSession lifecycle', () => {
       await handling
     })
 
+    it('shows nothing when stopped while the clipboard is being written', async () => {
+      const field = createField()
+      const copy = deferred<void>()
+      const writeText = vi.fn(() => copy.promise)
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText },
+        configurable: true,
+      })
+      const session = new WatchSession(field, detectionFor(field), {
+        onCodeFound: vi.fn(),
+        onAutofill: vi.fn(async () => false),
+      })
+      await session.start()
+      await emit({ type: 'SESSION_STARTED', session: { id: 's-stop-4' } })
+
+      const handling = emit(codeFound())
+      await flush(8)
+      expect(writeText).toHaveBeenCalledTimes(1)
+      session.stop()
+      copy.resolve()
+      await handling
+      await flush(8)
+
+      expect(vi.mocked(showNotification)).not.toHaveBeenCalled()
+      expect(sentMessageTypes()).not.toContain('SHOW_CODE_NOTIFICATION')
+    })
+
     it('does not copy or notify when stopped during the fill', async () => {
       const field = createField()
       const fill = deferred<boolean>()

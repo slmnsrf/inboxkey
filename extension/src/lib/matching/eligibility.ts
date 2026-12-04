@@ -125,7 +125,7 @@ export function isNewArrivalCandidateEligibleForAutofill(
  * page, so a sender match against it is no evidence.
  */
 export function isSharedHostingPage(pageHost: string): boolean {
-  const host = pageHost.toLowerCase().trim()
+  const host = pageHost.toLowerCase().trim().replace(/\.+$/, '')
   return getDomain(host) !== getDomain(host, { allowPrivateDomains: true })
 }
 
@@ -147,7 +147,10 @@ export function isStrictDomainMatch(
   if (!senderETLD || senderETLD.length === 0) return false
   if (!pageHost || pageHost.length === 0) return false
 
-  const siteETLD = extractETLD(pageHost)
+  // "docs.google.com." with the trailing root dot is the same host as
+  // "docs.google.com". Every check below works on the plain form.
+  const host = pageHost.toLowerCase().trim().replace(/\.+$/, '')
+  const siteETLD = extractETLD(host)
   if (!siteETLD) return false
 
   // Shared-host pages can't use the domain-match path: the registrable
@@ -155,8 +158,8 @@ export function isStrictDomainMatch(
   // victim.github.io both reduce to github.io). The public suffix list
   // covers most hosting suffixes; the blocklist holds the ones it lacks.
   if (SHARED_HOST_BLOCKLIST.has(siteETLD)) return false
-  if (isSharedHostingPage(pageHost)) return false
-  if (USER_CONTENT_HOSTS.has(pageHost.toLowerCase().trim())) return false
+  if (isSharedHostingPage(host)) return false
+  if (USER_CONTENT_HOSTS.has(host)) return false
 
   // A public mailbox domain says nothing about who sent the mail, not
   // even on that provider's own sign-in page: anyone can hold an address
