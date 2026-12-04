@@ -16,6 +16,7 @@
 
 /* eslint-disable no-useless-escape */
 
+import { getDomain } from 'tldts'
 import {
   MAGIC_LINK_KEYWORDS,
   MAGIC_LINK_URL_HINTS,
@@ -76,18 +77,34 @@ export function extractFromEmail(
   ctx: ExtractContext = {},
   opt: ExtractionOptions = {}
 ): ExtractResult {
-  const body = pickBestBody(email)
   const subject = (ctx.meta?.subject ?? email.subject ?? '')
 
   // Pass a single options object to the OTP extractor (compatible with v2 API).
-  const otps = extractOTPs(body, {
+  const otpOptions = {
     expectedLength: ctx.expected?.length,
     expectedCharset: ctx.expected?.charset,
     subject,
     threshold: undefined,               // let extractor default to precision-first
     windowRadius: opt.keywordWindowRadius,
     maxResults: 3,
-  })
+  }
+
+  // text/plain first. Many senders ship a stub text part ("This email
+  // requires an HTML-capable client") or put the code only in the
+  // subject ("482913 is your verification code"), so a body without a
+  // code falls through to the HTML part and then to the subject.
+  let otps: ReturnType<typeof extractOTPs> = []
+  if (email.text && email.text.trim()) {
+    otps = extractOTPs(email.text, otpOptions)
+  }
+  if (otps.length === 0 && email.html && email.html.trim()) {
+    otps = extractOTPs(htmlToLines(email.html), otpOptions)
+  }
+  if (otps.length === 0 && subject.trim()) {
+    const subjectLine = subject.trim()
+    otps = extractOTPs(subjectLine, otpOptions)
+      .filter(c => isTrustedSubjectCandidate(c, subjectLine))
+  }
 
   const links = extractMagicLinks(email, ctx, opt)
   return { otps, links }
@@ -184,16 +201,57 @@ export function extractMagicLinks(
 
 // ---------------- Implementation ----------------
 
-/** Prefer text/plain; fallback to HTML→text; otherwise a trimmed subject. */
-function pickBestBody(email: { subject?: string; text?: string; html?: string }): string {
-  if (email.text && email.text.trim()) return email.text
-  if (email.html && email.html.trim()) return htmlToText(email.html)
-  return (email.subject || '').trim()
+/**
+ * Bare "code" words that also appear in everyday subjects ("Fix code
+ * formatting (#4821)", "Promo code inside"). A subject is the last
+ * fallback and has no body context to disambiguate, so a number next
+ * to one of these is accepted only when the subject opens with it
+ * ("482913 is your Acme code").
+ */
+const GENERIC_SUBJECT_KEYWORDS: ReadonlySet<string> = new Set([
+  'code', 'codes', 'kod', 'kode', 'kód', 'codice', 'código', 'codigo', 'koodi', 'код',
+])
+
+function isTrustedSubjectCandidate(
+  candidate: { code: string; raw?: string; keyword?: string },
+  subject: string
+): boolean {
+  const keyword = (candidate.keyword ?? '')
+    .toLowerCase()
+    .replace(/^[^\p{L}\p{N}]+/u, '')
+    .trim()
+  if (keyword && !GENERIC_SUBJECT_KEYWORDS.has(keyword)) return true
+
+  const raw = (candidate.raw ?? candidate.code).toLowerCase()
+  return subject.toLowerCase().startsWith(raw)
 }
 
 /** Minimal HTML→text conversion (MV3 worker-safe). */
 function htmlToText(html: string): string {
   if (!html) return ''
+  return normalizeWhitespace(stripMarkup(html))
+}
+
+/**
+ * HTML→text that keeps one line per block element or table row.
+ *
+ * Whitespace in the markup itself (indentation, line breaks between
+ * tags) is collapsed first, so the only newlines left are real block
+ * boundaries. The OTP extractor relies on this to join a code rendered
+ * one digit per table cell without ever joining digits that sit in
+ * different rows or blocks.
+ */
+function htmlToLines(html: string): string {
+  if (!html) return ''
+  return stripMarkup(html.replace(/\s+/g, ' '))
+    .split('\n')
+    .map(normalizeWhitespace)
+    .filter(Boolean)
+    .join('\n')
+}
+
+/** Drop tags and decode basic entities; block ends become newlines. */
+function stripMarkup(html: string): string {
   // Remove script/style/comments first
   let s = html.replace(/<script[\s\S]*?<\/script>/gi, ' ')
               .replace(/<style[\s\S]*?<\/style>/gi, ' ')
@@ -203,11 +261,10 @@ function htmlToText(html: string): string {
   // Strip tags
   s = s.replace(/<\/?[^>]+>/g, ' ')
   // Decode minimal entities
-  s = s.replace(/&nbsp;/gi, ' ')
-       .replace(/&amp;/gi, '&')
-       .replace(/&lt;/gi, '<')
-       .replace(/&gt;/gi, '>')
-  return normalizeWhitespace(s)
+  return s.replace(/&nbsp;/gi, ' ')
+          .replace(/&amp;/gi, '&')
+          .replace(/&lt;/gi, '<')
+          .replace(/&gt;/gi, '>')
 }
 
 /**
@@ -244,14 +301,17 @@ function harvestAnchors(html: string): Array<{ href: string; anchorText: string;
   const res: Array<{ href: string; anchorText: string; localContext: string }> = []
   if (!html) return res
 
-  const re = /<a\b[^>]*?href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi
+  // href may be double-quoted, single-quoted or unquoted. Attribute
+  // values are HTML-encoded, so "&amp;" between query parameters has to
+  // be decoded or every parameter after the first is lost.
+  const re = /<a\b[^>]*?href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))[^>]*>([\s\S]*?)<\/a>/gi
   let m: RegExpExecArray | null
   while ((m = re.exec(html)) !== null) {
-    const href = (m[1] || '').trim()
+    const href = decodeHrefEntities(m[1] ?? m[2] ?? m[3] ?? '').trim()
     if (!href || /^(mailto:|tel:|#)/i.test(href)) continue
     // deny obvious dangerous anchors quickly
     if (containsAny(href.toLowerCase(), DANGEROUS_LINK_KEYWORDS)) continue
-    const text = normalizeWhitespace(stripTags(m[2] || ''))
+    const text = normalizeWhitespace(stripTags(m[4] || ''))
 
     // Per-anchor context. Strip the full pre/post HTML to visible
     // text, then slice by visible-char counts. Re-uses htmlToText so
@@ -272,6 +332,21 @@ function harvestAnchors(html: string): Array<{ href: string; anchorText: string;
     res.push({ href, anchorText: text, localContext })
   }
   return res
+}
+
+/** Decode the character references that occur in href attribute values. */
+const HREF_ENTITIES: Readonly<Record<string, string>> = {
+  '&amp;': '&', '&#38;': '&', '&#x26;': '&',
+  '&quot;': '"', '&#34;': '"', '&#x22;': '"',
+  '&#39;': "'", '&#x27;': "'", '&apos;': "'",
+  '&lt;': '<', '&#60;': '<', '&#x3c;': '<',
+  '&gt;': '>', '&#62;': '>', '&#x3e;': '>',
+}
+
+function decodeHrefEntities(href: string): string {
+  return href.replace(/&(?:amp|quot|apos|lt|gt|#\d{2}|#x[0-9a-f]{2});/gi, entity =>
+    HREF_ENTITIES[entity.toLowerCase()] ?? entity
+  )
 }
 
 /** Harvest bare URLs from plain text safely (no HTML tags). */
@@ -566,9 +641,17 @@ function hostOnly(d: string): string {
   try { return new URL(/^https?:\/\//.test(d) ? d : `https://${d}`).hostname.toLowerCase() } catch { return d.toLowerCase() }
 }
 
+/**
+ * True if two hosts belong to the same site: equal, parent/child, or
+ * siblings under one registrable domain ("www.acme.so" and
+ * "app.acme.so"). Private suffixes are honored so tenants of a shared
+ * host ("alice.github.io" and "mallory.github.io") stay separate sites.
+ */
 function sameOrSubdomain(a: string, b: string): boolean {
   if (!a || !b) return false
-  return a === b || a.endsWith('.' + b) || b.endsWith('.' + a)
+  if (a === b || a.endsWith('.' + b) || b.endsWith('.' + a)) return true
+  const site = getDomain(a, { allowPrivateDomains: true })
+  return !!site && site === getDomain(b, { allowPrivateDomains: true })
 }
 
 function clamp01(n: number): number {

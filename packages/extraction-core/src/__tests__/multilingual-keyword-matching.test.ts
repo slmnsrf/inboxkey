@@ -397,9 +397,12 @@ describe('Multilingual OTP Keyword Matching', () => {
       const text = 'Your verification code is ABCDEF'
 
       expect(extractOTPs(text)).toHaveLength(0)
+      // An alphanumeric charset expectation is not an opt-in: fields
+      // report it for numeric codes too.
+      expect(extractOTPs(text, { expectedCharset: 'alnum' })).toHaveLength(0)
 
       const result = extractOTPs(text, {
-        expectedCharset: 'alnum',
+        allowAlphaOnly: true,
       })
 
       expect(result).toHaveLength(1)

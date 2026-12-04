@@ -82,18 +82,19 @@ describe('Domain Affinity', () => {
       // alias, the affinity gate at session-controller.ts would silently
       // drop every Microsoft "Enter your code" autofill.
       expect(isAliasMatch('live.com', 'microsoft.com')).toBe(true)
-      expect(isAliasMatch('microsoft.com', 'live.com')).toBe(true)
       expect(isAliasMatch('outlook.com', 'microsoft.com')).toBe(true)
       expect(isAliasMatch('hotmail.com', 'microsoft.com')).toBe(true)
     })
 
-    it('should match Microsoft sign-in domains to each other via shared canonical', () => {
-      // live.com and outlook.com both alias to microsoft.com, so they
-      // should match each other through the shared-canonical branch in
-      // isAliasMatch (a user signing in on outlook.com whose OTP arrives
-      // from a live.com sender, or vice versa).
-      expect(isAliasMatch('live.com', 'outlook.com')).toBe(true)
-      expect(isAliasMatch('outlook.com', 'hotmail.com')).toBe(true)
+    it('should never trust a public mailbox domain as the sender side', () => {
+      // live.com, outlook.com and hotmail.com are public mailbox domains:
+      // anyone can send from them, so mail from one of them is not
+      // evidence that Microsoft sent it. They match only as the site.
+      expect(isAliasMatch('microsoft.com', 'live.com')).toBe(false)
+      expect(isAliasMatch('microsoft.com', 'outlook.com')).toBe(false)
+      expect(isAliasMatch('live.com', 'outlook.com')).toBe(false)
+      expect(isAliasMatch('outlook.com', 'hotmail.com')).toBe(false)
+      expect(isAliasMatch('xbox.com', 'hotmail.com')).toBe(false)
     })
 
     it('should return false for unrelated domains', () => {
