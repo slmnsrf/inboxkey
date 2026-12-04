@@ -7,6 +7,8 @@
 import { describe, it, expect } from 'vitest'
 import { extractOTPs, type OTPExtractOptions } from '../extraction/otp-extractor.js'
 
+const NL = String.fromCharCode(10)
+
 const codes = (text: string, opts: OTPExtractOptions = {}): string[] =>
   extractOTPs(text, opts).map(c => c.code)
 
@@ -37,6 +39,26 @@ describe('letter-only tokens', () => {
       expect(codes('Your verification code is RJKW', six)).toEqual([])
       expect(codes('Your verification code is listed below', six)).toEqual([])
       expect(codes('Your verification code is hidden', six)).toEqual([])
+    })
+
+    it('rejects a capitalised word that the sentence reads on from', () => {
+      expect(codes('YOUR LOGIN CODE IS LISTED BELOW' + NL + '482913', six)).toEqual(['482913'])
+      expect(codes('Your login code is LISTED below: 482913', six)).toEqual(['482913'])
+      expect(codes('VERIFICATION CODE: PLEASE DO NOT SHARE THIS WITH ANYONE', six)).toEqual([])
+      expect(codes('Verification code: PLEASE do not share it', six)).toEqual([])
+    })
+
+    it('rejects a capitalised word on a line written entirely in capitals', () => {
+      expect(codes('YOUR VERIFICATION CODE IS LISTED.' + NL + 'It is 482913', six)).toEqual(['482913'])
+    })
+
+    it('accepts the token at the end of a sentence or line', () => {
+      expect(codes('Your verification code is RJKWMW. It expires in 10 minutes.', six)).toEqual(['RJKWMW'])
+      expect(codes('Your verification code is RJKWMW' + NL + 'It expires in 10 minutes.', six)).toEqual(['RJKWMW'])
+    })
+
+    it('rejects a promotional word even when its sentence states it as a code', () => {
+      expect(codes('Your code is SUMMER. Save 20% on your next purchase.', six)).toEqual([])
     })
 
     it('keeps the numeric code when words surround it', () => {

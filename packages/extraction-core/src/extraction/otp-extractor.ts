@@ -726,15 +726,31 @@ const CODE_KEYWORD_PRESENT = new RegExp(
 /** The text ends by announcing a value: "... is", "...:", "... =". */
 const ANNOUNCES_VALUE = /(?::|=|(?<![\p{L}\p{N}])is)\s*$/iu
 
+/** The value closes its line or its sentence: nothing reads on after it. */
+const ENDS_STATEMENT = /^(?:[.!]?[ \t]*(?:\n|$)|[.!][ \t])/
+
 /**
  * A letter-only token is a code only when the email states it as one:
- * written in capitals, exactly as long as the field expects, and placed
- * directly after a code keyword and "is" or a colon ("Your verification
- * code is RJKWMW"). Capitalised prose near a keyword ("VERIFY YOUR
- * EMAIL", "PLEASE enter the code") does not follow that form.
+ * written in capitals, exactly as long as the field expects, placed
+ * directly after a code keyword and "is" or a colon, and closing the
+ * line or sentence ("Your verification code is RJKWMW.").
+ *
+ * Capitalised prose does not follow that form. "PLEASE enter the code"
+ * has no announcement before the word; "CODE IS LISTED BELOW" and
+ * "CODE: PLEASE DO NOT SHARE" read on after it. A line written entirely
+ * in capitals is skipped as well, since a capitalised word proves
+ * nothing there.
  */
 function isAnchoredAlphaCode(text: string, at: number, raw: string, length: number): boolean {
   if (raw.length !== length || !/^[A-Z]+$/.test(raw)) return false
+  const end = at + raw.length
+  if (!ENDS_STATEMENT.test(text.slice(end))) return false
+
+  const lineStart = text.lastIndexOf('\n', at - 1) + 1
+  const nextBreak = text.indexOf('\n', end)
+  const line = text.slice(lineStart, nextBreak === -1 ? text.length : nextBreak)
+  if (!/\p{Ll}/u.test(line)) return false
+
   const before = text.slice(Math.max(0, at - 48), at)
   if (!ANNOUNCES_VALUE.test(before)) return false
   return CODE_KEYWORD_PRESENT.test(normalizeKeywordText(before))
@@ -969,7 +985,11 @@ function isPlausibleOtpCandidate(text: string, c: InternalCandidate): boolean {
   if (isCssToken(text, c)) return false
   if (isSmsAppHashToken(text, c)) return false
   if (isDateOrdinal(c.code)) return false
-  if (isCommercialCodeContext(around, candidateSentence(text, c).toLowerCase())) return false
+  // Only a code with digits can be told apart from a promotional word by
+  // its own sentence ("Your code is SUMMER. Save 20%..."), so letter-only
+  // candidates keep the plain veto.
+  const ownSentence = /\d/.test(c.code) ? candidateSentence(text, c).toLowerCase() : undefined
+  if (isCommercialCodeContext(around, ownSentence)) return false
   if (isSoftwareCodeContext(around)) return false
   if (isStandaloneYear(c.code) && !hasStrongOtpContext(around)) return false
   // Universal password-reset/management guard. Catches keyword-strong
@@ -1086,12 +1106,16 @@ const COMMERCIAL_CONTEXT_PATTERNS: ReadonlyArray<RegExp> = [
   /\blifetime\s+(?:license|deal|access)\b/i,
 ]
 
-function isCommercialCodeContext(around: string, sentence: string): boolean {
+function isCommercialCodeContext(around: string, sentence?: string): boolean {
   if (!COMMERCIAL_CONTEXT_PATTERNS.some(p => p.test(around))) return false
   // A sentence that states the code outright ("Your verification code is
   // 482913.") keeps it when the commercial wording sits in a neighbouring
   // sentence, such as a promotional line in the footer.
-  if (hasStrongOtpContext(sentence) && !COMMERCIAL_CONTEXT_PATTERNS.some(p => p.test(sentence))) {
+  if (
+    sentence !== undefined &&
+    hasStrongOtpContext(sentence) &&
+    !COMMERCIAL_CONTEXT_PATTERNS.some(p => p.test(sentence))
+  ) {
     return false
   }
   return true
